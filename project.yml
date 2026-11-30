@@ -1,0 +1,46 @@
+name: EmbedServer
+options:
+  bundleIdPrefix: io.github.gavendor98
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  EmbedServer:
+    type: application
+    platform: iOS
+    sources:
+      - path: EmbedServer
+        excludes:
+          - Info.plist
+          - EmbedServer.entitlements
+    dependencies:
+      # Downloaded by CI from the pinned llama.cpp release, see LLAMA_CPP_VERSION.
+      - framework: Frameworks/llama.xcframework
+        embed: true
+        codeSign: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.gavendor98.embedserver
+        PRODUCT_NAME: EmbedServer
+        INFOPLIST_FILE: EmbedServer/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: EmbedServer/EmbedServer.entitlements
+        TARGETED_DEVICE_FAMILY: "2"
+        SUPPORTS_MACCATALYST: NO
+        ENABLE_BITCODE: NO
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+schemes:
+  EmbedServer:
+    build:
+      targets:
+        EmbedServer: all
+    run:
+      config: Debug
+    archive:
+      config: Release
