@@ -92,6 +92,16 @@ from being killed when the system as a whole runs out of memory: a background ap
 first to go. Another app taking exclusive audio interrupts it; the loop restarts when the interruption ends. Guided
 Access (below) is still the most reliable setup.
 
+**Screen off** (Settings, default on; timeout 10/20/60 s, default 20 s) protects OLED panels (iPad Pro M4/M5 tandem OLED)
+from burn-in: after the timeout without touch the whole view becomes pure black (#000, no text, status bar and home
+indicator hidden) and brightness drops to the minimum. OLED pixels at #000 are off. Any tap shows the stats again for
+the timeout and restores the brightness (it is also restored when you leave the app). While the stats are visible the
+text block shifts by a few points every 60 s (pixel shift). Auto-Lock stays disabled, so the listener keeps running
+while the screen is black.
+
+With **Keep running in background** on you may instead lock the iPad (top button): the audio loop keeps the app alive
+and the listener keeps answering.
+
 Info.plist has `NSLocalNetworkUsageDescription` and `NSBonjourServices = [_http._tcp]`. On first launch, accept the
 *Local Network* prompt.
 
