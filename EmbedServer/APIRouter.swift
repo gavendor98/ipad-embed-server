@@ -46,16 +46,18 @@ final class APIRouter: @unchecked Sendable {
         .error(503, "Loading model", type: "unavailable_error")
     }
 
-    /// llama-server shape (`{"status":"ok"}` / 503 error) plus "memory" and "model_state" keys.
+    /// llama-server shape (`{"status":"ok"}` / 503 error) plus "memory", "model_state" and "backend" keys.
     private func health() -> HTTPResponse {
         let memory = MemoryReport.summary()
         if engine.isReady {
-            return .jsonObject(200, ["status": "ok", "memory": memory, "model_state": engine.state.text])
+            return .jsonObject(200, ["status": "ok", "memory": memory, "model_state": engine.state.text,
+                                     "backend": engine.backend])
         }
         return .jsonObject(503, [
             "error": ["code": 503, "message": "Loading model", "type": "unavailable_error"] as [String: Any],
             "memory": memory,
             "model_state": engine.state.text,
+            "backend": engine.backend,
         ])
     }
 
@@ -137,8 +139,9 @@ final class APIRouter: @unchecked Sendable {
                 if error is EngineUnavailable {
                     reply(self.unavailable())
                 } else if let e = error as? EmbedError {
-                    reply(.error(e.isClientError ? 400 : 500, e.description,
-                                 type: e.isClientError ? "invalid_request_error" : "server_error"))
+                    let type = e.isClientError ? "invalid_request_error"
+                        : (e.httpStatus == 503 ? "unavailable_error" : "server_error")
+                    reply(.error(e.httpStatus, e.description, type: type))
                 } else {
                     reply(.error(500, "\(error)", type: "server_error"))
                 }

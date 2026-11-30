@@ -21,7 +21,7 @@ as `embed-server` (`_http._tcp`).
 | --- | --- | --- |
 | `POST` | `/v1/embeddings` (alias `/embeddings`) | OpenAI format. `input`: string, array of strings, array of token ids, or array of token-id arrays. Optional `encoding_format`: `float` (default) or `base64`. |
 | `POST` | `/embedding` | llama-server native format; accepts `input` or `content`. |
-| `GET` | `/health` | `{"status":"ok",...}` once the model is loaded; HTTP 503 `{"error":{"code":503,"message":"Loading model","type":"unavailable_error"},...}` while downloading/loading or after a failed load. Both also carry `memory` (the `/memory` numbers below plus the effective entitlements) and `model_state`. |
+| `GET` | `/health` | `{"status":"ok",...}` once the model is loaded; HTTP 503 `{"error":{"code":503,"message":"Loading model","type":"unavailable_error"},...}` while downloading/loading or after a failed load. Both also carry `memory` (the `/memory` numbers below plus the effective entitlements), `model_state` and `backend` (`metal` or `cpu`, see [Always-on behaviour](#always-on-behaviour)). |
 | `GET` | `/memory` | Memory telemetry, see [Memory](#memory). |
 | `GET` | `/v1/models` | One entry: the GGUF file name plus `n_embd`, `n_ctx`. |
 
@@ -92,6 +92,28 @@ from being killed when the system as a whole runs out of memory: a background ap
 first to go. Another app taking exclusive audio interrupts it; the loop restarts when the interruption ends. Guided
 Access (below) is still the most reliable setup.
 
+**Screen off** (Settings, default on; timeout 10/20/60 s, default 20 s) protects OLED panels (iPad Pro M4/M5 tandem OLED)
+from burn-in: after the timeout without touch the whole view becomes pure black (#000, no text, status bar and home
+indicator hidden) and brightness drops to the minimum. OLED pixels at #000 are off. Any tap shows the stats again for
+the timeout and restores the brightness (it is also restored when you leave the app). While the stats are visible the
+text block shifts by a few points every 60 s (pixel shift). Auto-Lock stays disabled, so the listener keeps running
+while the screen is black.
+
+With **Keep running in background** on you may instead lock the iPad (top button): the audio loop keeps the app alive
+and the listener keeps answering, but on the CPU. iOS refuses GPU work from background apps (the Metal command buffer
+fails with `BackgroundExecutionNotPermitted`, which llama.cpp reported as `llama_process failed with code -3`), so:
+
+| Setup | Backend | Speed |
+| --- | --- | --- |
+| App in the foreground, **Screen off** (black screen, Auto-Lock disabled) | `metal` (GPU) | fastest, **recommended** |
+| iPad locked or another app in front, with **Keep running in background** | `cpu` (one thread per performance core) | slower (not measured yet) |
+
+On `UIApplication.didEnterBackground` the app switches to a CPU llama context over the same mmap'd GGUF (no GPU
+layers, no weight repacking, so the weights are not copied); on `willEnterForeground` it switches back to a fresh Metal
+context. Requests that arrive during a switch wait for it instead of failing. If the CPU context cannot be created,
+embedding requests get HTTP 503 `unavailable_error` with the reason. The current backend is on screen (*backend* row),
+in `/health` (`backend`: `metal` or `cpu`) and in `/memory` (`backend`, `backend_info`).
+
 Info.plist has `NSLocalNetworkUsageDescription` and `NSBonjourServices = [_http._tcp]`. On first launch, accept the
 *Local Network* prompt.
 
@@ -111,6 +133,7 @@ assumed:
 | `entitlements` | `effective` (runtime check via `SecTaskCopyValueForEntitlement`, falling back to the code signature), plus `runtime`, `code_signature` and `provisioning_profile` (from `embedded.mobileprovision`) separately. |
 | `kernel_sysctl` | `kern.max_task_pmem`, `kern.entitled_max_task_pmem`, `kern.memorystatus_swap_all_apps` if the sandbox allows reading them (else `null`). |
 | `model` | Load parameters (`n_ctx`, `n_ubatch`, `flash_attn`, `load_mode`, `causal_attn`), `memory_check`, `footprint_before/after/delta_bytes`, and llama.cpp's own buffer-size log lines. |
+| `backend`, `backend_info` | `metal` or `cpu` (`none` before a model is loaded), the requested backend, the last switch error, the number of switches and the CPU thread count. |
 | `events` | Snapshots at launch, before/after each load, after every batch, on errors and on backgrounding. They are also logged to os_log (subsystem `io.github.gavendor98.embedserver`, category `memory`). |
 
 ```sh

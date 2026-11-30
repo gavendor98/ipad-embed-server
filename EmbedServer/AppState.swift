@@ -20,6 +20,12 @@ final class AppState: ObservableObject {
     @Published var skipMemoryCheck: Bool {
         didSet { defaults.set(skipMemoryCheck, forKey: "skipMemoryCheck") }
     }
+    @Published var screenOffEnabled: Bool {
+        didSet { defaults.set(screenOffEnabled, forKey: "screenOffEnabled") }
+    }
+    @Published var screenOffTimeout: Int {
+        didSet { defaults.set(screenOffTimeout, forKey: "screenOffTimeout") }
+    }
     @Published private(set) var status = "starting"
     @Published private(set) var listenerStatus = "stopped"
     @Published private(set) var downloadProgress: Double?
@@ -33,6 +39,7 @@ final class AppState: ObservableObject {
     @Published private(set) var selectedModel: String?
     @Published private(set) var memoryLine = "-"
     @Published private(set) var keepAliveStatus = "off"
+    @Published private(set) var backendLine = "none"
     let entitlementLine = EntitlementReport.current.summaryLine
 
     let engine = EmbeddingEngine()
@@ -44,6 +51,8 @@ final class AppState: ObservableObject {
     private var loadGeneration = 0
     private var config: LlamaEmbedder.Config
     private var started = false
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    private var switchTask: UIBackgroundTaskIdentifier = .invalid
 
     private let defaults = UserDefaults.standard
 
@@ -63,6 +72,9 @@ final class AppState: ObservableObject {
         nUbatchText = String(config.nUbatch)
         keepAliveInBackground = defaults.bool(forKey: "keepAliveInBackground")
         skipMemoryCheck = defaults.bool(forKey: "skipMemoryCheck")
+        screenOffEnabled = defaults.object(forKey: "screenOffEnabled") as? Bool ?? true
+        let savedTimeout = defaults.integer(forKey: "screenOffTimeout")
+        screenOffTimeout = [10, 20, 60].contains(savedTimeout) ? savedTimeout : 20
         selectedModel = defaults.string(forKey: "selectedModel")
         self.port = port
         router = APIRouter(engine: engine)
@@ -70,8 +82,20 @@ final class AppState: ObservableObject {
             Task { @MainActor in
                 self?.requestsServed += 1
                 self?.lastLatencyMs = ms
+                self?.refreshBackend()
             }
         }
+        // Metal work is refused while the app is in the background (locked iPad, other app in front), so the
+        // engine serves from a CPU context there and from a fresh Metal context in the foreground.
+        let nc = NotificationCenter.default
+        lifecycleObservers.append(nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil,
+                                                 queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.switchBackend(background: true) }
+        })
+        lifecycleObservers.append(nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil,
+                                                 queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.switchBackend(background: false) }
+        })
         keepAlive.onChange = { [weak self] st in self?.keepAliveStatus = st }
         ModelDownloader.migrateLegacyModels()
         refreshModels()
@@ -99,6 +123,42 @@ final class AppState: ObservableObject {
         if keepAliveInBackground && keepAlive.isRunning { return }
         server?.stop()
         listenerStatus = "stopped (background)"
+    }
+
+    /// Tells the engine which backend to use. The background switch (loading the CPU model, creating its
+    /// context) runs inside a background task so iOS does not suspend the app halfway through when
+    /// keep-alive is off.
+    private func switchBackend(background: Bool) {
+        if background && switchTask == .invalid {
+            switchTask = UIApplication.shared.beginBackgroundTask(withName: "backend switch") { [weak self] in
+                self?.endSwitchTask()
+            }
+        }
+        engine.setBackground(background) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshBackend()
+                self?.refreshMemory()
+                self?.endSwitchTask()
+            }
+        }
+    }
+
+    private func endSwitchTask() {
+        guard switchTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(switchTask)
+        switchTask = .invalid
+    }
+
+    func refreshBackend() {
+        let info = engine.backendInfo
+        var line: String
+        switch engine.backend {
+        case "metal": line = "metal (GPU)"
+        case "cpu": line = "cpu, \(info["cpu_threads"] ?? "?") threads (background: Metal not allowed, slower)"
+        default: line = "none"
+        }
+        if let err = info["error"] as? String { line += " · \(err)" }
+        backendLine = line
     }
 
     func refreshMemory() {
@@ -264,6 +324,7 @@ final class AppState: ObservableObject {
                 guard let self else { return }
                 self.defaults.removeObject(forKey: "pendingLoad")
                 self.refreshMemory()
+                self.refreshBackend()
                 guard generation == self.loadGeneration else { return }
                 switch state {
                 case .ready(let info):
