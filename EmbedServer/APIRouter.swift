@@ -4,6 +4,7 @@ import Foundation
 ///   POST /v1/embeddings, /embeddings  (OpenAI format)
 ///   POST /embedding                    (llama-server native format)
 ///   GET  /health, /v1/health, /v1/models, /models
+/// plus GET /memory (memory telemetry, entitlements, load parameters, recent memory events).
 final class APIRouter: @unchecked Sendable {
     private let engine: EmbeddingEngine
     private let created = Int(Date().timeIntervalSince1970)
@@ -24,15 +25,17 @@ final class APIRouter: @unchecked Sendable {
             reply(health())
         case ("GET", "/v1/models"), ("GET", "/models"):
             reply(models())
+        case ("GET", "/memory"):
+            reply(.jsonObject(200, MemoryReport.full(engine: engine)))
         case ("GET", "/"):
             reply(HTTPResponse(status: 200, contentType: "text/plain; charset=utf-8",
-                               body: Data("embed-server: POST /v1/embeddings, POST /embedding, GET /health, GET /v1/models\n".utf8)))
+                               body: Data("embed-server: POST /v1/embeddings, POST /embedding, GET /health, GET /v1/models, GET /memory\n".utf8)))
         case ("POST", "/v1/embeddings"), ("POST", "/embeddings"):
             embeddings(req, oaiCompat: true, reply)
         case ("POST", "/embedding"):
             embeddings(req, oaiCompat: false, reply)
         case (_, "/v1/embeddings"), (_, "/embeddings"), (_, "/embedding"),
-             (_, "/health"), (_, "/v1/health"), (_, "/v1/models"), (_, "/models"):
+             (_, "/health"), (_, "/v1/health"), (_, "/v1/models"), (_, "/models"), (_, "/memory"):
             reply(.error(405, "Method Not Allowed", type: "invalid_request_error"))
         default:
             reply(.error(404, "File Not Found", type: "not_found_error"))
@@ -43,14 +46,23 @@ final class APIRouter: @unchecked Sendable {
         .error(503, "Loading model", type: "unavailable_error")
     }
 
+    /// llama-server shape (`{"status":"ok"}` / 503 error) plus "memory" and "model_state" keys.
     private func health() -> HTTPResponse {
-        engine.isReady ? .json(200, "{\"status\":\"ok\"}") : unavailable()
+        let memory = MemoryReport.summary()
+        if engine.isReady {
+            return .jsonObject(200, ["status": "ok", "memory": memory, "model_state": engine.state.text])
+        }
+        return .jsonObject(503, [
+            "error": ["code": 503, "message": "Loading model", "type": "unavailable_error"] as [String: Any],
+            "memory": memory,
+            "model_state": engine.state.text,
+        ])
     }
 
     private func models() -> HTTPResponse {
         let name = jsonString(engine.modelName)
         let body = "{\"object\":\"list\",\"data\":[{\"id\":\(name),\"object\":\"model\",\"created\":\(created),"
-            + "\"owned_by\":\"llamacpp\",\"meta\":{\"n_embd\":\(engine.nEmbd),\"n_ctx\":\(LlamaEmbedder.contextSize),"
+            + "\"owned_by\":\"llamacpp\",\"meta\":{\"n_embd\":\(engine.nEmbd),\"n_ctx\":\(engine.nCtx),"
             + "\"pooling\":\"last\",\"ready\":\(engine.isReady)}}]}"
         return .json(200, body)
     }

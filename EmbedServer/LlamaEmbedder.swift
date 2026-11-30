@@ -9,9 +9,15 @@ enum EmbedError: Error, CustomStringConvertible {
     case tooLarge(tokens: Int, limit: Int)
     case decodeFailed(Int32)
     case noEmbedding
+    case insufficientMemory(file: String, fileBytes: UInt64, availableBytes: UInt64)
 
     var description: String {
         switch self {
+        case .insufficientMemory(let file, let size, let available):
+            return "refused to load \(file): the file is \(gib(size)) but only \(gib(available)) is available to this app "
+                + "(os_proc_available_memory) and 1 GiB is kept as margin. Install a build whose increased-memory-limit "
+                + "entitlement is active (README: Getting more RAM; check GET /memory), use a smaller quant, or turn on "
+                + "'Skip memory check' in Settings if /memory shows the weights are not counted in phys_footprint."
         case .modelLoadFailed(let p): return "failed to load model: \(p)"
         case .contextFailed: return "failed to create llama context"
         case .batchFailed: return "failed to allocate batch"
@@ -35,9 +41,22 @@ enum EmbedError: Error, CustomStringConvertible {
 /// Thin wrapper around llama.cpp that reproduces
 /// `llama-server --embedding --pooling last` (euclidean normalisation, embd_normalize = 2).
 /// Not thread safe: every call must happen on EmbeddingEngine's serial queue.
+///
+/// Memory layout (llama.cpp b12864, checked against its source):
+///  - weights: load_mode MMAP maps the GGUF read-only with MAP_SHARED and Metal wraps the mapping with
+///    newBufferWithBytesNoCopy, so weights are file-backed pages, never copied into the heap;
+///  - KV cache: n_ctx cells shared by all sequences (kv_unified), about 144 MiB per 1024 tokens for
+///    Qwen3-Embedding-4B/8B (36 layers x 8 KV heads x 128 dims x K+V x f16);
+///  - compute buffer: grows with n_ubatch (activations) and, without flash attention, with n_ubatch x n_ctx.
 final class LlamaEmbedder {
-    static let contextSize: UInt32 = 8192
-    static let batchSize: UInt32 = 2048
+    struct Config: Equatable {
+        var nCtx: UInt32 = 1024
+        var nUbatch: UInt32 = 512
+
+        static let ctxRange: ClosedRange<UInt32> = 64...32768
+        static let ubatchRange: ClosedRange<UInt32> = 32...8192
+    }
+
     static let maxSequences: UInt32 = 8
 
     private static let backendOnce: Void = { llama_backend_init() }()
@@ -46,35 +65,58 @@ final class LlamaEmbedder {
     private let ctx: OpaquePointer
     private let vocab: OpaquePointer
     private let batch: OpaquePointer
+    /// Called after every llama_process with (tokens, sequences) in that batch.
+    var onBatch: ((Int, Int) -> Void)?
 
     let nEmbd: Int
     let nCtx: Int
     let nBatch: Int
+    let nUbatch: Int
     let nSeqMax: Int
+    let causalAttn: Bool
+    let flashAttn: String
     let description: String
 
-    init(path: String) throws {
+    init(path: String, config: Config) throws {
+        LlamaLog.install()
+        LlamaLog.reset()
         _ = LlamaEmbedder.backendOnce
 
         var mp = llama_model_default_params()
         mp.n_gpu_layers = -1 // negative = offload all layers to Metal
+        mp.load_mode = LLAMA_LOAD_MODE_MMAP // never copy weights into the heap
 
         guard let model = llama_model_load_from_file(path, mp) else {
-            throw EmbedError.modelLoadFailed((path as NSString).lastPathComponent)
+            let why = LlamaLog.lastError().map { ": \($0)" } ?? ""
+            throw EmbedError.modelLoadFailed((path as NSString).lastPathComponent + why)
         }
 
+        let nCtx = min(max(config.nCtx, Config.ctxRange.lowerBound), Config.ctxRange.upperBound)
         var cp = llama_context_default_params()
-        cp.n_ctx = LlamaEmbedder.contextSize
-        cp.n_batch = LlamaEmbedder.batchSize
-        cp.n_ubatch = LlamaEmbedder.batchSize // embeddings: n_batch must equal n_ubatch
+        cp.n_ctx = nCtx
+        cp.n_batch = nCtx // causal models clamp n_batch to n_ctx anyway
+        // Causal models (Qwen3-Embedding: the GGUF has no attention.causal key, so llama.cpp uses causal
+        // attention) may split one sequence across ubatches; only non-causal ones need n_ubatch >= tokens.
+        cp.n_ubatch = min(max(config.nUbatch, Config.ubatchRange.lowerBound), nCtx)
         cp.n_seq_max = LlamaEmbedder.maxSequences
         cp.kv_unified = true // every sequence may use the full context
         cp.embeddings = true
         cp.pooling_type = LLAMA_POOLING_TYPE_LAST
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO // llama.cpp probes the Metal kernel and falls back
 
-        guard let ctx = llama_init_from_model(model, cp) else {
+        guard var ctx = llama_init_from_model(model, cp) else {
             llama_model_free(model)
             throw EmbedError.contextFailed
+        }
+        if !llama_get_causal_attn(ctx) && llama_n_ubatch(ctx) < llama_n_batch(ctx) {
+            // Non-causal (BERT-style) model: the whole sequence must fit in one ubatch.
+            llama_free(ctx)
+            cp.n_ubatch = cp.n_batch
+            guard let wide = llama_init_from_model(model, cp) else {
+                llama_model_free(model)
+                throw EmbedError.contextFailed
+            }
+            ctx = wide
         }
         guard let vocab = llama_model_get_vocab(model) else {
             llama_free(ctx)
@@ -94,7 +136,10 @@ final class LlamaEmbedder {
         self.nEmbd = Int(llama_model_n_embd_out(model))
         self.nCtx = Int(llama_n_ctx(ctx))
         self.nBatch = Int(llama_n_batch(ctx))
+        self.nUbatch = Int(llama_n_ubatch(ctx))
         self.nSeqMax = Int(llama_n_seq_max(ctx))
+        self.causalAttn = llama_get_causal_attn(ctx)
+        self.flashAttn = LlamaLog.flashAttentionStatus()
 
         var buf = [CChar](repeating: 0, count: 256)
         _ = llama_model_desc(model, &buf, buf.count)
@@ -173,9 +218,10 @@ final class LlamaEmbedder {
         _ = llama_batch_ext_set_output_embd(batch, idx, output)
     }
 
-    private func process() throws {
+    private func process(tokens: Int, sequences: Int) throws {
         let ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)
         if ret != 0 { throw EmbedError.decodeFailed(ret) }
+        onBatch?(tokens, sequences)
     }
 
     private func pooled(seq: Int32) throws -> [Float] {
@@ -191,7 +237,7 @@ final class LlamaEmbedder {
                 try add(t, pos: j, seq: Int32(s), output: j == tokens.count - 1)
             }
         }
-        try process()
+        try process(tokens: group.reduce(0) { $0 + $1.count }, sequences: group.count)
         return try (0..<group.count).map { try pooled(seq: Int32($0)) }
     }
 
@@ -204,7 +250,7 @@ final class LlamaEmbedder {
             for j in off..<end {
                 try add(tokens[j], pos: j, seq: 0, output: j == tokens.count - 1)
             }
-            try process()
+            try process(tokens: end - off, sequences: 1)
             off = end
         }
         return try pooled(seq: 0)

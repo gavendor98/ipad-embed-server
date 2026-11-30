@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "2"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
 targets:
   EmbedServer:
@@ -19,6 +19,7 @@ targets:
         excludes:
           - Info.plist
           - EmbedServer.entitlements
+          - EmbedServer-eva.entitlements
     dependencies:
       # Downloaded by CI from the pinned llama.cpp release, see LLAMA_CPP_VERSION.
       - framework: Frameworks/llama.xcframework

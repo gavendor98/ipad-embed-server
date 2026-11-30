@@ -1,12 +1,47 @@
 import Foundation
 
-/// Downloads GGUF files into Application Support/Models with progress.
+struct LocalModel: Identifiable, Hashable {
+    let name: String
+    let bytes: UInt64
+    var id: String { name }
+}
+
+/// Downloads GGUF files into the app's Documents folder with progress. Documents is visible in the Files app
+/// (UIFileSharingEnabled + LSSupportsOpeningDocumentsInPlace), so models can also be copied in by hand.
 final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     static var modelsDirectory: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let dir = base.appendingPathComponent("Models", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    /// Every *.gguf in Documents, sorted by name.
+    static func localModels() -> [LocalModel] {
+        let fm = FileManager.default
+        let items = (try? fm.contentsOfDirectory(at: modelsDirectory, includingPropertiesForKeys: [.fileSizeKey],
+                                                 options: [.skipsHiddenFiles])) ?? []
+        return items
+            .filter { $0.pathExtension.lowercased() == "gguf" }
+            .map { url in
+                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                return LocalModel(name: url.lastPathComponent, bytes: UInt64(max(0, size)))
+            }
+            .sorted { $0.name < $1.name }
+    }
+
+    /// v0.1.0 kept models in Application Support/Models; move them to Documents (same volume, no copy).
+    static func migrateLegacyModels() {
+        let fm = FileManager.default
+        let legacy = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Models", isDirectory: true)
+        guard let items = try? fm.contentsOfDirectory(at: legacy, includingPropertiesForKeys: nil) else { return }
+        for item in items where item.pathExtension.lowercased() == "gguf" {
+            let dest = modelsDirectory.appendingPathComponent(item.lastPathComponent)
+            if fm.fileExists(atPath: dest.path) {
+                try? fm.removeItem(at: item)
+            } else {
+                try? fm.moveItem(at: item, to: dest)
+            }
+        }
+        try? fm.removeItem(at: legacy)
     }
 
     /// Local file for a remote URL: the last path component (e.g. Qwen3-Embedding-4B-Q8_0.gguf).
