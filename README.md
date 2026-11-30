@@ -6,8 +6,11 @@ An iPadOS app that turns an iPad into a LAN text-embedding server. It runs a GGU
 
 - llama.cpp: the official Apple `llama-<tag>-xcframework.zip`, pinned in [`LLAMA_CPP_VERSION`](LLAMA_CPP_VERSION)
   (tag **b12864**, SHA-256 checked in CI).
-- Default model: [`Qwen3-Embedding-4B-Q8_0.gguf`](https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF), context 8192.
+- Default model: [`Qwen3-Embedding-4B-Q8_0.gguf`](https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF), context 1024
+  (configurable).
 - Target: iPad with Apple silicon, iPadOS 17+ (built for an iPad Pro M5 with 12 GB).
+- Two IPAs per release: `EmbedServer.ipa` (increased-memory-limit, use this one) and `EmbedServer-eva.ipa`
+  (increased-memory-limit + extended-virtual-addressing). See [Getting more RAM](#getting-more-ram).
 
 ## API
 
@@ -18,7 +21,8 @@ as `embed-server` (`_http._tcp`).
 | --- | --- | --- |
 | `POST` | `/v1/embeddings` (alias `/embeddings`) | OpenAI format. `input`: string, array of strings, array of token ids, or array of token-id arrays. Optional `encoding_format`: `float` (default) or `base64`. |
 | `POST` | `/embedding` | llama-server native format; accepts `input` or `content`. |
-| `GET` | `/health` | `{"status":"ok"}` once the model is loaded; HTTP 503 `{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}` while downloading/loading. |
+| `GET` | `/health` | `{"status":"ok",...}` once the model is loaded; HTTP 503 `{"error":{"code":503,"message":"Loading model","type":"unavailable_error"},...}` while downloading/loading or after a failed load. Both also carry `memory` (the `/memory` numbers below plus the effective entitlements) and `model_state`. |
+| `GET` | `/memory` | Memory telemetry, see [Memory](#memory). |
 | `GET` | `/v1/models` | One entry: the GGUF file name plus `n_embd`, `n_ctx`. |
 
 ```sh
@@ -40,30 +44,149 @@ Behaviour matches llama-server's embedding path:
 - `"content"` in the body switches `/v1/embeddings` to the native response shape, as llama-server does.
 - Error bodies use llama-server's `{"error":{"code","message","type"}}` shape.
 
-Arrays are batched: short inputs are packed into one decode on separate sequences (up to 8 sequences, 2048 tokens per
-batch). An input longer than the batch is processed alone in chunks. Inputs longer than the 8192-token context are
-rejected with HTTP 400. All inference runs on a single serial queue, one batch at a time.
+Arrays are batched: short inputs are packed into one decode on separate sequences (up to 8 sequences and `n_ctx`
+tokens per batch, since the sequences share one KV cache of `n_ctx` cells). Inputs longer than `n_ctx` (default 1024)
+are rejected with HTTP 400, so set `n_ctx` to the longest chunk your client sends. All inference runs on a single serial
+queue, one batch at a time.
 
 **The model must be the same one the client's index was built with** (same GGUF, same quantisation). Embeddings from a
 different model or quant are not comparable with the stored vectors, and the client must re-index if you change it.
 
 ## Model management
 
-The settings panel (tap *Settings*) has a Hugging Face GGUF URL field (a `.../resolve/main/<file>.gguf` link) and the
-port. *Apply* downloads the file into the app's Application Support folder, with a progress bar, then reloads the model.
-After a successful load, older `.gguf` files are deleted to free space. *Re-download* fetches the current URL again.
-On first launch the default model (about 4.3 GB) downloads automatically.
+Models live in the app's **Documents** folder, which is visible in the Files app (*On My iPad → Embed Server*, enabled
+by `UIFileSharingEnabled` and `LSSupportsOpeningDocumentsInPlace`). You can copy any `.gguf` there from Files, a USB
+drive or a Mac/PC (Finder/iTunes file sharing). The settings panel (tap *Settings*) has:
+
+- **Model** picker: every `.gguf` in Documents with its size; picking one loads it. *Rescan* refreshes the list.
+- **URL** field + *Download & load*: downloads a Hugging Face `.../resolve/main/<file>.gguf` link into Documents with a
+  progress bar, then loads it. *Re-download* fetches the URL again. The current model keeps serving meanwhile.
+- **Port**, **n_ctx** (64-32768, default 1024), **n_ubatch** (32-8192, default 512) + *Apply* (reloads the model).
+- **Keep running in background** and **Skip memory check** toggles (below).
+
+On first launch the default model (about 4.3 GB) downloads automatically. Files from v0.1.0 (Application Support) are
+moved to Documents on first start. Models are no longer deleted automatically; delete unused ones in the Files app.
+To try the 8B model, download
+`https://huggingface.co/Qwen/Qwen3-Embedding-8B-GGUF/resolve/main/Qwen3-Embedding-8B-Q6_K.gguf` (6.21 GB) and compare
+with `/memory`. It produces different vectors, so the client must re-index if you switch for real.
+
+**Memory check before loading.** The app refuses to load a GGUF larger than `os_proc_available_memory()` minus 1 GiB and
+says so on screen, in `/health` (`model_state`) and in `/memory`. That is deliberately conservative: XNU leaves clean
+file-backed pages (the mmap'd weights) out of `phys_footprint`, but it does count `iokit_mapped` memory, and whether
+Metal's no-copy buffer over the mapping lands there could not be settled from the source. If `/memory` shows a
+`footprint_delta_bytes` far below the file size after loading a model, the weights are not counted and you can enable
+*Skip memory check* to try a bigger file. If the app is killed during a load, the next launch does not retry
+automatically (it shows "the previous load ... did not finish"); pick a model to try again.
 
 ## Always-on behaviour
 
 While the app is in the foreground it disables Auto-Lock, shows a black screen at low brightness (the *Dim screen* toggle
-sets 5% or 50%) with `IP:port`, model, request count and last latency. iOS stops network listeners when an app goes to
-the background, so the listener restarts each time the app returns to the foreground. **Keep the app in the foreground.**
+sets 5% or 50%) with `IP:port`, model, request count, last latency, memory and entitlements. Without keep-alive iOS
+stops network listeners when an app goes to the background, so the listener restarts each time the app returns to
+the foreground.
 
-Entitlements requested: `com.apple.developer.kernel.increased-memory-limit` and
-`com.apple.developer.kernel.extended-virtual-addressing`, so the 4B Q8 model (about 4.3 GB) plus context fits.
+**Keep running in background** (default off) starts a silent `AVAudioSession` `.playback` loop (mixes with other audio;
+Info.plist `UIBackgroundModes = audio`), so iOS does not suspend the app and the listener keeps answering while you use
+other apps. It costs battery because the audio hardware stays awake (minor on the charger). It does not protect the app
+from being killed when the system as a whole runs out of memory: a background app with a multi-GB footprint is among the
+first to go. Another app taking exclusive audio interrupts it; the loop restarts when the interruption ends. Guided
+Access (below) is still the most reliable setup.
+
 Info.plist has `NSLocalNetworkUsageDescription` and `NSBonjourServices = [_http._tcp]`. On first launch, accept the
 *Local Network* prompt.
+
+## Memory
+
+`GET /memory` (and the *memory* / *entitlements* rows on screen) report what the kernel says, so limits are measured, not
+assumed:
+
+| Field | Meaning |
+| --- | --- |
+| `now.os_proc_available_memory_bytes` | Bytes left before jetsam kills the app (limit minus footprint). |
+| `now.phys_footprint_bytes` | `TASK_VM_INFO` `phys_footprint`, the value jetsam compares with the limit. |
+| `now.limit_bytes` | footprint + available, i.e. the app's actual memory limit. |
+| `now.external_bytes` | Resident file-backed pages. mmap'd weights show up here, outside the footprint. |
+| `phys_footprint_peak_since_launch_bytes` | Kernel lifetime peak (`ledger_phys_footprint_peak`). |
+| `physical_memory_bytes` | Device RAM. |
+| `entitlements` | `effective` (runtime check via `SecTaskCopyValueForEntitlement`, falling back to the code signature), plus `runtime`, `code_signature` and `provisioning_profile` (from `embedded.mobileprovision`) separately. |
+| `kernel_sysctl` | `kern.max_task_pmem`, `kern.entitled_max_task_pmem`, `kern.memorystatus_swap_all_apps` if the sandbox allows reading them (else `null`). |
+| `model` | Load parameters (`n_ctx`, `n_ubatch`, `flash_attn`, `load_mode`, `causal_attn`), `memory_check`, `footprint_before/after/delta_bytes`, and llama.cpp's own buffer-size log lines. |
+| `events` | Snapshots at launch, before/after each load, after every batch, on errors and on backgrounding. They are also logged to os_log (subsystem `io.github.gavendor98.embedserver`, category `memory`). |
+
+```sh
+curl -s http://IPAD_IP:5006/memory | python3 -m json.tool | less
+```
+
+How the footprint is kept small (llama.cpp b12864, checked in its source; the sizes are estimates until measured):
+
+- **Weights: mmap, never in the heap.** `load_mode = LLAMA_LOAD_MODE_MMAP` maps the GGUF `PROT_READ`, `MAP_SHARED`;
+  Metal wraps the mapping with `newBufferWithBytesNoCopy`, so weights are clean file-backed pages. All layers are on
+  Metal (`n_gpu_layers = -1`).
+- **KV cache: `n_ctx`.** One cache of `n_ctx` cells shared by the 8 sequences. For Qwen3-Embedding-4B and 8B (36 layers,
+  8 KV heads x 128, f16) that is about 144 MiB per 1024 tokens: 144 MiB at the default 1024, 1.1 GiB at v0.1.0's 8192.
+- **Compute buffer: `n_ubatch`.** Activations scale with `n_ubatch` (and, without flash attention, attention scores scale
+  with `n_ubatch x n_ctx`). Qwen3-Embedding is causal (its GGUF has no `attention.causal` key, so llama.cpp defaults to
+  causal), and for causal models llama.cpp splits a sequence across ubatches, so `n_ubatch` can be smaller than the
+  input. Only non-causal (BERT-style) models need `n_ubatch >= tokens per sequence`; for those the app automatically
+  raises `n_ubatch` to `n_ctx`. Smaller `n_ubatch` = smaller buffer but more GPU passes per batch (slower); 512 is the
+  default, try 128-256 if memory is tight.
+- **Flash attention: auto.** `LLAMA_FLASH_ATTN_TYPE_AUTO` makes llama.cpp test the Metal kernel and fall back if it is
+  missing; the outcome is in `model.flash_attn` (`on` / `off (not supported)`).
+
+## Getting more RAM
+
+Status (2026-11): there is no public jailbreak or TrollStore for M5 iPads on iPadOS 26, so a signed entitlement is the
+only way to raise the limit.
+
+What the entitlements do (XNU source, `kern_memorystatus.c` / `kern_exec.c`):
+
+- `com.apple.developer.kernel.increased-memory-limit` raises the per-app jetsam limit to the device's
+  `entitled_max_task_pmem`. On devices with app swap enabled (`memorystatus_swap_all_apps`, M-series iPads) that value is
+  the full DRAM size. It also gives the app the large ("jumbo") virtual address space.
+- `com.apple.developer.kernel.extended-virtual-addressing` only gives the large address space, which the first one
+  already does. So `EmbedServer.ipa` (increased-memory-limit only) is enough; `EmbedServer-eva.ipa` is just for testing.
+- AltStore and SideStore sign with the entitlements that are both in the IPA and in the provisioning profile Apple
+  generates for the App ID. An entitlement the App ID lacks is dropped rather than failing the install. AltStore's
+  signing code cannot add the Increased Memory Limit capability to an App ID by itself, so with a free Apple ID you
+  enable it once with [GetMoreRam](https://github.com/hugeBlack/GetMoreRam).
+
+### AltStore 2.2+ (AltServer on the PC)
+
+1. Install `EmbedServer.ipa` with AltStore (see [Sideloading](#sideloading-with-a-free-apple-id-altstore--altserver-on-windows)).
+2. Download `GetMoreRam.ipa` from <https://github.com/hugeBlack/GetMoreRam/releases> and install it with AltStore too
+   (*My Apps → +*). Free accounts allow 3 apps including AltStore, so this uses the last slot.
+3. Open GetMoreRam → *Settings* → sign in with the **same Apple ID** AltStore uses.
+4. *App IDs* → *Refresh* → tap the Embed Server App ID (AltStore registers it as
+   `io.github.gavendor98.embedserver.<TEAMID>`) → *Add Increased Memory Limit*.
+5. Back in AltStore, install `EmbedServer.ipa` again (*My Apps → +*). It installs over the old copy (Documents and the
+   model stay) with a new profile that contains the entitlement. Later 7-day refreshes keep it, because the capability
+   stays on the App ID. You can remove GetMoreRam afterwards to free the slot.
+6. Check `/memory` (below).
+
+### SideStore + GetMoreRam
+
+1. Install `EmbedServer.ipa` and `GetMoreRam.ipa` with SideStore.
+2. GetMoreRam → *Settings* → sign in with the Apple ID SideStore uses → *App IDs* → *Refresh* → tap Embed Server →
+   *Add Increased Memory Limit*.
+3. In SideStore install `EmbedServer.ipa` again (or refresh it) so it fetches the new profile.
+4. Check `/memory`.
+
+### Confirming it worked
+
+```sh
+curl -s http://IPAD_IP:5006/memory | python3 -c 'import json,sys; m=json.load(sys.stdin); n=m["now"]; \
+  print(m["entitlements"]["effective"], "limit %.2f GiB" % (n["limit_bytes"]/2**30), "RAM %.2f GiB" % (n["physical_memory_bytes"]/2**30))'
+```
+
+- `entitlements.effective.increased-memory-limit` must be `true`, and `provisioning_profile` should show it too. If the
+  profile says `false`, the App ID does not have the capability yet (repeat the GetMoreRam step, then reinstall).
+- `now.limit_bytes` (footprint + available) is the real limit. Expected on a 12 GB M5 iPad Pro:
+  - entitlement **not** active: the default limit, reported around 5-6 GiB (from third-party reports, not measured
+    here). Note the value so you can compare.
+  - entitlement active: clearly higher. Per XNU with app swap on, up to the full RAM (about 11-12 GiB); devices
+    without app swap use a device-tree value, reported around 9-9.6 GiB. Anything well above the non-entitled number
+    means it took effect.
+- `kernel_sysctl` may give the exact limits (`kern.max_task_pmem_mb`, `kern.entitled_max_task_pmem_mb`) if readable.
 
 ## Building
 
@@ -73,8 +196,11 @@ There is no checked-in `.xcodeproj`. GitHub Actions ([`.github/workflows/build.y
 1. downloads the pinned llama.cpp xcframework and checks its SHA-256,
 2. runs `xcodegen generate` from [`project.yml`](project.yml),
 3. builds `generic/platform=iOS` with `CODE_SIGNING_ALLOWED=NO`,
-4. ad-hoc signs the app only to embed the entitlements, then zips `Payload/EmbedServer.app` into `EmbedServer.ipa`,
-5. uploads the IPA as a workflow artifact. On `v*` tags it also attaches the IPA to a GitHub Release.
+4. ad-hoc signs the app twice, once per entitlements file, only to embed the entitlements, and zips
+   `EmbedServer.ipa` ([`EmbedServer.entitlements`](EmbedServer/EmbedServer.entitlements): increased-memory-limit) and
+   `EmbedServer-eva.ipa` ([`EmbedServer-eva.entitlements`](EmbedServer/EmbedServer-eva.entitlements): plus
+   extended-virtual-addressing); the log prints each IPA's entitlements,
+5. uploads both IPAs as a workflow artifact. On `v*` tags it also attaches them to a GitHub Release.
 
 To bump llama.cpp, edit `LLAMA_CPP_VERSION` (tag + SHA-256 of `llama-<tag>-xcframework.zip`).
 
@@ -88,15 +214,15 @@ To bump llama.cpp, edit `LLAMA_CPP_VERSION` (tag + SHA-256 of `llama-<tag>-xcfra
    works). Use a secondary Apple ID if you prefer.
 4. On the iPad: *Settings → General → VPN & Device Management* → trust your Apple ID. On iPadOS 16+ also turn on
    *Settings → Privacy & Security → Developer Mode* and restart.
-5. Download `EmbedServer.ipa` from the latest [Release](../../releases) on the iPad, or copy it over. Then in AltStore:
+5. Download `EmbedServer.ipa` (not `-eva`) from the latest [Release](../../releases) on the iPad, or copy it over. Then in AltStore:
    *My Apps → +* → pick the IPA. AltStore re-signs it with your Apple ID.
 6. **Refresh every 7 days.** Free-account signatures expire after 7 days. Leave AltServer running on the PC on the same
    Wi-Fi with iTunes Wi-Fi sync on. AltStore refreshes in the background, or you can open AltStore and tap *Refresh All*.
    If it expires the app will not launch until refreshed. Your downloaded model stays.
 
-Free Apple IDs are limited to 3 sideloaded apps (AltStore counts as one) and 10 App IDs per 7 days. If AltStore refuses one
-of the memory entitlements for a free account, the app still installs but the memory limit may be too low for large
-models. In that case use a smaller quant (e.g. Q4_K_M).
+Free Apple IDs are limited to 3 sideloaded apps (AltStore counts as one) and 10 App IDs per 7 days. If the App ID does
+not have a memory entitlement, AltStore drops it and the app still installs, but with the default limit. Follow
+[Getting more RAM](#getting-more-ram), or use a smaller quant (e.g. Q4_K_M).
 
 ## Recommended iPad settings
 

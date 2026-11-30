@@ -134,6 +134,13 @@ final class MemoryMonitor: @unchecked Sendable {
 enum MemoryReport {
     private static let metalDevice = MTLCreateSystemDefaultDevice()
 
+    private static func sysctlInt(_ name: String) -> Any {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname(name, &value, &size, nil, 0) == 0 else { return NSNull() }
+        return Int(value)
+    }
+
     static func summary() -> [String: Any] {
         let s = MemoryMonitor.shared.sample()
         var out = s.json
@@ -159,6 +166,14 @@ enum MemoryReport {
                 return d
             },
         ]
+        // XNU sysctls (read-only on release kernels; null if the sandbox refuses): the default per-app limit,
+        // the limit granted by increased-memory-limit, and whether app swap is on (then the entitled limit is
+        // the full DRAM size, see initialize_entitled_max_task_limit in kern_memorystatus.c).
+        out["kernel_sysctl"] = [
+            "kern.max_task_pmem_mb": sysctlInt("kern.max_task_pmem"),
+            "kern.entitled_max_task_pmem_mb": sysctlInt("kern.entitled_max_task_pmem"),
+            "kern.memorystatus_swap_all_apps": sysctlInt("kern.memorystatus_swap_all_apps"),
+        ] as [String: Any]
         if let dev = metalDevice {
             out["metal"] = [
                 "recommended_max_working_set_bytes": dev.recommendedMaxWorkingSetSize,
