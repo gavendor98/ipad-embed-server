@@ -8,6 +8,7 @@ struct ContentView: View {
     @FocusState private var editing: Bool
 
     private let ipTimer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
+    private let memoryTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
     var body: some View {
         ZStack {
@@ -31,10 +32,13 @@ struct ContentView: View {
                 }
                 row("requests", String(state.requestsServed))
                 row("last latency", state.lastLatencyMs.map { String(format: "%.0f ms", $0) } ?? "-")
+                row("memory", state.memoryLine)
+                row("entitlements", state.entitlementLine)
+                row("background", state.keepAliveStatus)
 
                 Spacer()
 
-                if showSettings { settings }
+                if showSettings { ScrollView { settings }.frame(maxHeight: 420) }
 
                 HStack(spacing: 24) {
                     Button(showSettings ? "Hide settings" : "Settings") { showSettings.toggle() }
@@ -49,11 +53,31 @@ struct ContentView: View {
         .onAppear { applyBrightness() }
         .onChange(of: dim) { _, _ in applyBrightness() }
         .onReceive(ipTimer) { _ in state.refreshIP() }
+        .onReceive(memoryTimer) { _ in state.refreshMemory() }
+    }
+
+    private var modelSelection: Binding<String> {
+        Binding(get: { state.selectedModel ?? "" }, set: { state.select($0) })
     }
 
     private var settings: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Hugging Face GGUF URL (must match the client's index)")
+            Text("Model (.gguf files in this app's Documents folder, see Files → On My iPad → Embed Server)")
+                .foregroundStyle(Color(white: 0.5))
+            HStack {
+                Picker("Model", selection: modelSelection) {
+                    if state.selectedModel == nil || !state.localModels.contains(where: { $0.name == state.selectedModel }) {
+                        Text(state.localModels.isEmpty ? "no .gguf in Documents" : "choose a model").tag(state.selectedModel ?? "")
+                    }
+                    ForEach(state.localModels) { m in
+                        Text("\(m.name)  \(gib(m.bytes))").tag(m.name)
+                    }
+                }
+                .pickerStyle(.menu)
+                Spacer()
+                Button("Rescan") { state.refreshModels() }
+            }
+            Text("Or download a GGUF URL into Documents (must match the client's index)")
                 .foregroundStyle(Color(white: 0.5))
             TextField("https://huggingface.co/.../model.gguf", text: $state.modelURLText)
                 .textInputAutocapitalization(.never)
@@ -62,22 +86,40 @@ struct ContentView: View {
                 .focused($editing)
                 .textFieldStyle(.roundedBorder)
             HStack {
-                Text("Port").foregroundStyle(Color(white: 0.5))
-                TextField("5006", text: $state.portText)
-                    .keyboardType(.numberPad)
-                    .focused($editing)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 120)
                 Spacer()
                 Button("Re-download") { state.redownload() }
+                Button("Download & load") {
+                    editing = false
+                    state.downloadURL()
+                }
+                .buttonStyle(.bordered)
+            }
+            HStack {
+                Text("Port").foregroundStyle(Color(white: 0.5))
+                numberField("5006", $state.portText)
+                Text("n_ctx").foregroundStyle(Color(white: 0.5))
+                numberField("1024", $state.nCtxText)
+                Text("n_ubatch").foregroundStyle(Color(white: 0.5))
+                numberField("512", $state.nUbatchText)
+                Spacer()
                 Button("Apply") {
                     editing = false
                     state.apply()
                 }
                 .buttonStyle(.bordered)
             }
+            Toggle("Keep running in background (silent audio, uses more battery)", isOn: $state.keepAliveInBackground)
+            Toggle("Skip memory check before loading (GGUF size vs available memory - 1 GiB)", isOn: $state.skipMemoryCheck)
         }
         .font(.body.monospaced())
+    }
+
+    private func numberField(_ placeholder: String, _ text: Binding<String>) -> some View {
+        TextField(placeholder, text: text)
+            .keyboardType(.numberPad)
+            .focused($editing)
+            .textFieldStyle(.roundedBorder)
+            .frame(width: 110)
     }
 
     private func row(_ label: String, _ value: String) -> some View {

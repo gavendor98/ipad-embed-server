@@ -48,20 +48,30 @@ jobs:
             build | tee build.log | grep -E '(error|warning: unable|BUILD (SUCCEEDED|FAILED))' || true
           test -d build/Build/Products/Release-iphoneos/EmbedServer.app
 
-      - name: Package IPA
+      - name: Package IPAs
         run: |
           set -euo pipefail
-          rm -rf Payload EmbedServer.ipa
-          mkdir Payload
-          cp -R build/Build/Products/Release-iphoneos/EmbedServer.app Payload/
-          # Ad-hoc signature only to embed the entitlements; AltStore re-signs with the user's Apple ID.
-          for fw in Payload/EmbedServer.app/Frameworks/*.framework; do
-            codesign --force --sign - "$fw"
-          done
-          codesign --force --sign - --entitlements EmbedServer/EmbedServer.entitlements Payload/EmbedServer.app
-          codesign -d --entitlements - Payload/EmbedServer.app || true
-          zip -qry EmbedServer.ipa Payload
-          ls -lh EmbedServer.ipa
+          # One build, two ad-hoc signatures that only differ in the embedded entitlements;
+          # AltStore/SideStore re-sign with the user's Apple ID and keep the ones the profile allows.
+          #   EmbedServer.ipa      increased-memory-limit (safe default for free Apple IDs)
+          #   EmbedServer-eva.ipa  increased-memory-limit + extended-virtual-addressing
+          package() {
+            local ipa="$1" ents="$2"
+            rm -rf Payload "$ipa"
+            mkdir Payload
+            cp -R build/Build/Products/Release-iphoneos/EmbedServer.app Payload/
+            for fw in Payload/EmbedServer.app/Frameworks/*.framework; do
+              codesign --force --sign - "$fw"
+            done
+            codesign --force --sign - --entitlements "$ents" Payload/EmbedServer.app
+            echo "== $ipa entitlements"
+            codesign -d --entitlements - --xml Payload/EmbedServer.app | plutil -p -
+            zip -qry "$ipa" Payload
+            ls -lh "$ipa"
+          }
+          package EmbedServer.ipa EmbedServer/EmbedServer.entitlements
+          package EmbedServer-eva.ipa EmbedServer/EmbedServer-eva.entitlements
+          rm -rf Payload
 
       - name: Upload build log on failure
         if: failure()
@@ -71,14 +81,16 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Upload IPA artifact
+      - name: Upload IPA artifacts
         uses: actions/upload-artifact@v4
         with:
           name: EmbedServer-ipa
-          path: EmbedServer.ipa
+          path: |
+            EmbedServer.ipa
+            EmbedServer-eva.ipa
           if-no-files-found: error
 
-      - name: Attach IPA to release
+      - name: Attach IPAs to release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
@@ -86,5 +98,5 @@ jobs:
           source LLAMA_CPP_VERSION
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
             gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" \
-              --notes "Unsigned IPA for sideloading with AltStore. Built against llama.cpp ${LLAMA_CPP_TAG}."
-          gh release upload "$GITHUB_REF_NAME" EmbedServer.ipa --clobber
+              --notes "Ad-hoc signed IPAs for sideloading with AltStore/SideStore, built against llama.cpp ${LLAMA_CPP_TAG}. EmbedServer.ipa: increased-memory-limit (use this with a free Apple ID). EmbedServer-eva.ipa: increased-memory-limit + extended-virtual-addressing. See README, Getting more RAM."
+          gh release upload "$GITHUB_REF_NAME" EmbedServer.ipa EmbedServer-eva.ipa --clobber

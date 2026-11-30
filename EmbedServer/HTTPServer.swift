@@ -17,6 +17,14 @@ struct HTTPResponse {
         HTTPResponse(status: status, body: Data(text.utf8))
     }
 
+    static func jsonObject(_ status: Int, _ object: [String: Any]) -> HTTPResponse {
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
+            return error(500, "could not encode JSON", type: "server_error")
+        }
+        return HTTPResponse(status: status, body: data)
+    }
+
     static func error(_ status: Int, _ message: String, type: String) -> HTTPResponse {
         json(status, "{\"error\":{\"code\":\(status),\"message\":\(jsonString(message)),\"type\":\"\(type)\"}}")
     }

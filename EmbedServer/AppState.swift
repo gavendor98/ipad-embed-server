@@ -9,6 +9,17 @@ final class AppState: ObservableObject {
 
     @Published var modelURLText: String
     @Published var portText: String
+    @Published var nCtxText: String
+    @Published var nUbatchText: String
+    @Published var keepAliveInBackground: Bool {
+        didSet {
+            defaults.set(keepAliveInBackground, forKey: "keepAliveInBackground")
+            updateKeepAlive()
+        }
+    }
+    @Published var skipMemoryCheck: Bool {
+        didSet { defaults.set(skipMemoryCheck, forKey: "skipMemoryCheck") }
+    }
     @Published private(set) var status = "starting"
     @Published private(set) var listenerStatus = "stopped"
     @Published private(set) var downloadProgress: Double?
@@ -18,12 +29,20 @@ final class AppState: ObservableObject {
     @Published private(set) var lastLatencyMs: Double?
     @Published private(set) var ipAddress = "-"
     @Published private(set) var port: UInt16
+    @Published private(set) var localModels: [LocalModel] = []
+    @Published private(set) var selectedModel: String?
+    @Published private(set) var memoryLine = "-"
+    @Published private(set) var keepAliveStatus = "off"
+    let entitlementLine = EntitlementReport.current.summaryLine
 
     let engine = EmbeddingEngine()
     private let router: APIRouter
     private let downloader = ModelDownloader()
+    private let keepAlive = BackgroundKeepAlive()
     private var server: HTTPServer?
-    private var activeModelURL: String?
+    private var downloadingURL: String?
+    private var loadGeneration = 0
+    private var config: LlamaEmbedder.Config
     private var started = false
 
     private let defaults = UserDefaults.standard
@@ -32,8 +51,19 @@ final class AppState: ObservableObject {
         let url = defaults.string(forKey: "modelURL") ?? AppState.defaultModelURL
         let savedPort = defaults.integer(forKey: "port")
         let port = (1...65535).contains(savedPort) ? UInt16(savedPort) : AppState.defaultPort
+        var config = LlamaEmbedder.Config()
+        let savedCtx = defaults.integer(forKey: "nCtx")
+        if LlamaEmbedder.Config.ctxRange.contains(UInt32(clamping: savedCtx)) { config.nCtx = UInt32(savedCtx) }
+        let savedUbatch = defaults.integer(forKey: "nUbatch")
+        if LlamaEmbedder.Config.ubatchRange.contains(UInt32(clamping: savedUbatch)) { config.nUbatch = UInt32(savedUbatch) }
+        self.config = config
         modelURLText = url
         portText = String(port)
+        nCtxText = String(config.nCtx)
+        nUbatchText = String(config.nUbatch)
+        keepAliveInBackground = defaults.bool(forKey: "keepAliveInBackground")
+        skipMemoryCheck = defaults.bool(forKey: "skipMemoryCheck")
+        selectedModel = defaults.string(forKey: "selectedModel")
         self.port = port
         router = APIRouter(engine: engine)
         router.onServed = { [weak self] ms in
@@ -42,6 +72,11 @@ final class AppState: ObservableObject {
                 self?.lastLatencyMs = ms
             }
         }
+        keepAlive.onChange = { [weak self] st in self?.keepAliveStatus = st }
+        ModelDownloader.migrateLegacyModels()
+        refreshModels()
+        MemoryMonitor.shared.record("launch")
+        refreshMemory()
     }
 
     // MARK: lifecycle
@@ -49,16 +84,55 @@ final class AppState: ObservableObject {
     func becameActive() {
         UIApplication.shared.isIdleTimerDisabled = true
         refreshIP()
-        startServer() // iOS tears listeners down in the background: always restart
+        refreshModels()
+        // Without keep-alive iOS tears the listener down in the background, so restart it unless it survived.
+        if server == nil || listenerStatus != "listening" { startServer() }
         if !started {
             started = true
-            loadModel(urlString: modelURLText)
+            updateKeepAlive()
+            initialLoad()
         }
     }
 
     func enteredBackground() {
+        MemoryMonitor.shared.record("entered background")
+        if keepAliveInBackground && keepAlive.isRunning { return }
         server?.stop()
         listenerStatus = "stopped (background)"
+    }
+
+    func refreshMemory() {
+        let s = MemoryMonitor.shared.sample()
+        let limit = s.limitBytes > 0 ? gib(s.limitBytes) : "n/a"
+        memoryLine = "footprint \(gib(s.footprintBytes)) (peak \(gib(MemoryMonitor.shared.peakBytes(s)))) · "
+            + "available \(gib(s.availableBytes)) · limit \(limit) · RAM \(gib(MemorySnapshot.physicalBytes))"
+    }
+
+    func refreshModels() {
+        localModels = ModelDownloader.localModels()
+    }
+
+    private func updateKeepAlive() {
+        if keepAliveInBackground { keepAlive.start() } else { keepAlive.stop() }
+    }
+
+    /// First launch: load the selected Documents model, or download the URL. If the previous launch died
+    /// while loading (most likely killed for exceeding the memory limit), do not retry automatically.
+    private func initialLoad() {
+        if let pending = defaults.string(forKey: "pendingLoad") {
+            defaults.removeObject(forKey: "pendingLoad")
+            MemoryMonitor.shared.record("previous load of \(pending) did not finish")
+            status = "the previous load of \(pending) did not finish (the app was probably killed for exceeding "
+                + "its memory limit). Pick a model in Settings to retry."
+            engine.markFailed("previous load of \(pending) did not finish")
+            modelName = pending
+            return
+        }
+        if let name = selectedModel, localModels.contains(where: { $0.name == name }) {
+            loadFile(named: name)
+        } else {
+            download(urlString: modelURLText)
+        }
     }
 
     func refreshIP() {
@@ -67,9 +141,8 @@ final class AppState: ObservableObject {
 
     // MARK: settings
 
+    /// Applies port, n_ctx and n_ubatch. A changed n_ctx/n_ubatch reloads the selected model.
     func apply() {
-        let trimmedURL = modelURLText.trimmingCharacters(in: .whitespacesAndNewlines)
-        modelURLText = trimmedURL
         if let p = UInt16(portText.trimmingCharacters(in: .whitespaces)), p > 0 {
             if p != port {
                 port = p
@@ -79,16 +152,50 @@ final class AppState: ObservableObject {
         } else {
             portText = String(port)
         }
-        if trimmedURL != activeModelURL {
-            loadModel(urlString: trimmedURL)
+        var next = config
+        if let c = UInt32(nCtxText.trimmingCharacters(in: .whitespaces)), LlamaEmbedder.Config.ctxRange.contains(c) {
+            next.nCtx = c
         }
+        if let u = UInt32(nUbatchText.trimmingCharacters(in: .whitespaces)), LlamaEmbedder.Config.ubatchRange.contains(u) {
+            next.nUbatch = u
+        }
+        nCtxText = String(next.nCtx)
+        nUbatchText = String(next.nUbatch)
+        if next != config {
+            config = next
+            defaults.set(Int(next.nCtx), forKey: "nCtx")
+            defaults.set(Int(next.nUbatch), forKey: "nUbatch")
+            if let name = selectedModel, localModels.contains(where: { $0.name == name }) {
+                loadFile(named: name)
+            }
+        }
+    }
+
+    /// Downloads the URL into Documents (unless that file already exists) and loads it.
+    func downloadURL() {
+        let trimmed = modelURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+        modelURLText = trimmed
+        download(urlString: trimmed)
     }
 
     func redownload() {
         guard let remote = URL(string: modelURLText.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
-        try? FileManager.default.removeItem(at: ModelDownloader.localURL(for: remote))
-        activeModelURL = nil
-        loadModel(urlString: remote.absoluteString)
+        let local = ModelDownloader.localURL(for: remote)
+        if selectedModel == local.lastPathComponent {
+            engine.markLoading("re-downloading") // the old mapping is released before the file is replaced
+        }
+        try? FileManager.default.removeItem(at: local)
+        refreshModels()
+        download(urlString: remote.absoluteString)
+    }
+
+    /// Picker selection: load a GGUF that is already in Documents.
+    func select(_ name: String) {
+        guard !name.isEmpty, localModels.contains(where: { $0.name == name }) else { return }
+        downloader.cancel()
+        downloadingURL = nil
+        downloadProgress = nil
+        loadFile(named: name)
     }
 
     // MARK: server
@@ -105,7 +212,7 @@ final class AppState: ObservableObject {
 
     // MARK: model
 
-    private func loadModel(urlString: String) {
+    private func download(urlString: String) {
         guard let remote = URL(string: urlString), let scheme = remote.scheme?.lowercased(),
               scheme == "https" || scheme == "http" else {
             status = "invalid model URL"
@@ -113,57 +220,61 @@ final class AppState: ObservableObject {
             return
         }
         defaults.set(urlString, forKey: "modelURL")
-        activeModelURL = urlString
         let local = ModelDownloader.localURL(for: remote)
         if FileManager.default.fileExists(atPath: local.path) {
             downloader.cancel()
-            loadLocal(local, remoteString: urlString)
+            downloadingURL = nil
+            downloadProgress = nil
+            loadFile(named: local.lastPathComponent)
             return
         }
+        downloadingURL = urlString
         status = "downloading \(local.lastPathComponent)"
-        engine.markLoading("downloading")
+        if !engine.isReady { engine.markLoading("downloading") } // keep serving the current model meanwhile
         downloadProgress = 0
         downloader.download(remote, progress: { [weak self] p in
             self?.downloadProgress = p
         }, completion: { [weak self] result in
-            guard let self, self.activeModelURL == urlString else { return }
+            guard let self, self.downloadingURL == urlString else { return }
+            self.downloadingURL = nil
             self.downloadProgress = nil
             switch result {
-            case .success(let file): self.loadLocal(file, remoteString: urlString)
+            case .success(let file):
+                self.refreshModels()
+                self.loadFile(named: file.lastPathComponent)
             case .failure(let error):
                 self.status = "download failed: \(error.localizedDescription)"
-                self.engine.markFailed("download failed")
+                if !self.engine.isReady { self.engine.markFailed("download failed") }
             }
         })
     }
 
-    private func loadLocal(_ file: URL, remoteString: String) {
-        status = "loading \(file.lastPathComponent)"
-        modelName = file.lastPathComponent
+    private func loadFile(named name: String) {
+        let file = ModelDownloader.modelsDirectory.appendingPathComponent(name)
+        loadGeneration += 1
+        let generation = loadGeneration
+        selectedModel = name
+        defaults.set(name, forKey: "selectedModel")
+        defaults.set(name, forKey: "pendingLoad") // cleared when the load returns; survives a jetsam kill
+        status = "loading \(name)"
+        modelName = name
         modelInfo = ""
-        engine.load(url: file) { [weak self] state in
+        engine.load(url: file, config: config, skipMemoryCheck: skipMemoryCheck) { [weak self] state in
             Task { @MainActor in
-                guard let self, self.activeModelURL == remoteString else { return }
+                guard let self else { return }
+                self.defaults.removeObject(forKey: "pendingLoad")
+                self.refreshMemory()
+                guard generation == self.loadGeneration else { return }
                 switch state {
                 case .ready(let info):
                     self.status = "ready"
                     self.modelInfo = info
-                    self.removeOtherModels(keeping: file)
                 case .failed(let why):
                     self.status = "load failed: \(why)"
                 default:
                     break
                 }
             }
-        }
-    }
-
-    /// Frees storage: only the active GGUF is kept.
-    private func removeOtherModels(keeping file: URL) {
-        let fm = FileManager.default
-        guard let items = try? fm.contentsOfDirectory(at: ModelDownloader.modelsDirectory, includingPropertiesForKeys: nil) else { return }
-        for item in items where item.lastPathComponent != file.lastPathComponent && item.pathExtension.lowercased() == "gguf" {
-            try? fm.removeItem(at: item)
         }
     }
 }

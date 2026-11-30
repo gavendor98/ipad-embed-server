@@ -8,7 +8,19 @@ final class EmbeddingEngine: @unchecked Sendable {
         case loading(String)
         case ready(String)
         case failed(String)
+
+        var text: String {
+            switch self {
+            case .empty: return "empty"
+            case .loading(let what): return "loading \(what)"
+            case .ready(let info): return "ready: \(info)"
+            case .failed(let why): return "failed: \(why)"
+            }
+        }
     }
+
+    /// Bytes kept free on top of the GGUF size when checking os_proc_available_memory before a load.
+    static let memoryMargin: UInt64 = 1 << 30
 
     let queue = DispatchQueue(label: "embedserver.inference", qos: .userInitiated)
 
@@ -16,6 +28,8 @@ final class EmbeddingEngine: @unchecked Sendable {
     private var _state: State = .empty
     private var _modelName = ""
     private var _nEmbd = 0
+    private var _nCtx = 0
+    private var _loadInfo: [String: Any] = [:]
     private var embedder: LlamaEmbedder? // only touched on `queue`
 
     var state: State {
@@ -38,26 +52,101 @@ final class EmbeddingEngine: @unchecked Sendable {
         return _nEmbd
     }
 
-    private func setState(_ s: State, name: String? = nil, nEmbd: Int? = nil) {
+    var nCtx: Int {
+        lock.lock(); defer { lock.unlock() }
+        return _nCtx
+    }
+
+    /// Parameters and measured memory of the last load attempt, for GET /memory.
+    var loadInfo: [String: Any] {
+        lock.lock(); defer { lock.unlock() }
+        var info = _loadInfo
+        info["llama_log"] = LlamaLog.memoryLines()
+        return info
+    }
+
+    private func setState(_ s: State, name: String? = nil, nEmbd: Int? = nil, nCtx: Int? = nil,
+                          loadInfo: [String: Any]? = nil) {
         lock.lock()
         _state = s
         if let name { _modelName = name }
         if let nEmbd { _nEmbd = nEmbd }
+        if let nCtx { _nCtx = nCtx }
+        if let loadInfo { _loadInfo = loadInfo }
         lock.unlock()
     }
 
     /// Frees the current model (if any) and loads `url`. Completion runs on the inference queue.
-    func load(url: URL, completion: @escaping (State) -> Void) {
+    ///
+    /// Before loading, the GGUF size is compared with os_proc_available_memory() minus a 1 GiB margin and
+    /// the load is refused if it does not fit (unless `skipMemoryCheck`). The check is conservative on
+    /// purpose: XNU leaves clean file-backed pages out of phys_footprint, but it does count "iokit_mapped"
+    /// memory, and whether Metal's no-copy wrapping of the mmap'd weights lands there is only known by
+    /// measuring (see footprint_delta_bytes in GET /memory). A load that overshoots the limit gets the app
+    /// killed, so refusing is the safe default.
+    func load(url: URL, config: LlamaEmbedder.Config, skipMemoryCheck: Bool, completion: @escaping (State) -> Void) {
         let name = url.lastPathComponent
         setState(.loading(name), name: name)
         queue.async {
             self.embedder = nil // free the old model before allocating the new one
+            let monitor = MemoryMonitor.shared
+            let before = monitor.record("before load \(name)")
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let fileBytes = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+            var info: [String: Any] = [
+                "file": name,
+                "file_bytes": fileBytes,
+                "requested_n_ctx": config.nCtx,
+                "requested_n_ubatch": config.nUbatch,
+                "load_mode": "mmap",
+                "mmap_supported": llama_supports_mmap(),
+                "memory_margin_bytes": EmbeddingEngine.memoryMargin,
+                "footprint_before_bytes": before.footprintBytes,
+                "available_before_bytes": before.availableBytes,
+            ]
+            if skipMemoryCheck {
+                info["memory_check"] = "skipped (setting)"
+            } else if before.availableBytes == 0 {
+                info["memory_check"] = "not possible (os_proc_available_memory returned 0)"
+            } else if fileBytes + EmbeddingEngine.memoryMargin > before.availableBytes {
+                let why = EmbedError.insufficientMemory(file: name, fileBytes: fileBytes,
+                                                        availableBytes: before.availableBytes).description
+                info["memory_check"] = "refused"
+                monitor.record("load refused \(name)")
+                self.setState(.failed(why), nEmbd: 0, nCtx: 0, loadInfo: info)
+                completion(self.state)
+                return
+            } else {
+                info["memory_check"] = "passed"
+            }
+            let start = Date()
             do {
-                let e = try LlamaEmbedder(path: url.path)
+                let e = try LlamaEmbedder(path: url.path, config: config)
+                e.onBatch = { tokens, seqs in
+                    monitor.record("after batch: \(tokens) tokens, \(seqs) sequences")
+                }
+                let after = monitor.record("after load \(name)")
+                info["load_seconds"] = Date().timeIntervalSince(start)
+                info["n_ctx"] = e.nCtx
+                info["n_batch"] = e.nBatch
+                info["n_ubatch"] = e.nUbatch
+                info["n_seq_max"] = e.nSeqMax
+                info["n_embd"] = e.nEmbd
+                info["causal_attn"] = e.causalAttn
+                info["flash_attn"] = e.flashAttn
+                info["description"] = e.description
+                info["footprint_after_bytes"] = after.footprintBytes
+                info["footprint_delta_bytes"] = Int64(after.footprintBytes) - Int64(before.footprintBytes)
+                info["external_after_bytes"] = after.externalBytes
+                info["available_after_bytes"] = after.availableBytes
                 self.embedder = e
-                self.setState(.ready("\(e.description), n_embd \(e.nEmbd)"), nEmbd: e.nEmbd)
+                let summary = "\(e.description), n_embd \(e.nEmbd), n_ctx \(e.nCtx), n_ubatch \(e.nUbatch), "
+                    + "flash attn \(e.flashAttn), footprint +\(gib(UInt64(max(0, Int64(after.footprintBytes) - Int64(before.footprintBytes)))))"
+                self.setState(.ready(summary), nEmbd: e.nEmbd, nCtx: e.nCtx, loadInfo: info)
             } catch {
-                self.setState(.failed("\(error)"))
+                monitor.record("load failed \(name)")
+                info["error"] = "\(error)"
+                self.setState(.failed("\(error)"), nEmbd: 0, nCtx: 0, loadInfo: info)
             }
             completion(self.state)
         }
@@ -98,6 +187,7 @@ final class EmbeddingEngine: @unchecked Sendable {
                 let vecs = try e.embed(tokenised)
                 completion(.success(Output(embeddings: vecs, tokenCounts: tokenised.map(\.count))))
             } catch {
+                MemoryMonitor.shared.record("batch failed: \(error)")
                 completion(.failure(error))
             }
         }
