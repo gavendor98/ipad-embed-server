@@ -41,6 +41,7 @@ struct ContentView: View {
                 row("listener", state.listenerStatus)
                 row("model", state.modelName)
                 if !state.modelInfo.isEmpty { row("", state.modelInfo) }
+                row("backend", state.backendLine)
                 if let p = state.downloadProgress {
                     ProgressView(value: p) {
                         Text(String(format: "downloading %.1f%%", p * 100))
