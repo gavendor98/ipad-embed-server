@@ -106,7 +106,7 @@ final class AppState: ObservableObject {
         self.reranker = reranker
         embedSlot = Slot(engine: engine, config: embedConfig)
         rerankSlot = Slot(engine: reranker, config: rerankConfig)
-        embed =SlotStatus(urlText: defaults.string(forKey: "modelURL") ?? AppState.defaultModelURL,
+        embed = SlotStatus(urlText: defaults.string(forKey: "modelURL") ?? AppState.defaultModelURL,
                            nCtxText: String(embedConfig.nCtx), nUbatchText: String(embedConfig.nUbatch),
                            status: "starting", selected: defaults.string(forKey: "selectedModel"))
         rerank = SlotStatus(urlText: defaults.string(forKey: AppState.key("modelURL", .rerank)) ?? AppState.defaultRerankerURL,
