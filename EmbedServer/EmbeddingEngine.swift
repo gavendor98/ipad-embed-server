@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import llama
 
 /// Owns one model slot (the embedder or the reranker) and serialises its inference on its own queue, so a
@@ -281,10 +282,34 @@ final class EmbeddingEngine: @unchecked Sendable {
                 info["external_after_bytes"] = after.externalBytes
                 info["available_after_bytes"] = after.availableBytes
                 info["llama_log"] = LlamaLog.memoryLines()
+                if let dev = MemoryReport.metalDevice {
+                    // Both slots' Metal buffers (no-copy weights, KV, compute) count here. Past the working set,
+                    // ggml-metal's command buffers fail; the first failure still returns success with zeroed
+                    // outputs (the error only surfaces on the next decode), so refuse instead of serving garbage.
+                    let allocated = UInt64(max(0, dev.currentAllocatedSize))
+                    let limit = dev.recommendedMaxWorkingSetSize
+                    info["metal_allocated_after_bytes"] = allocated
+                    info["metal_working_set_bytes"] = limit
+                    if allocated > limit && !skipMemoryCheck {
+                        info["memory_check"] = "refused (GPU working set)"
+                        throw EmbedError.gpuWorkingSet(file: name, allocatedBytes: allocated, limitBytes: limit)
+                    }
+                }
                 self.embedder = e
                 self.publishBackend(e.backend, error: nil, switched: false)
                 self.applyBackend() // loaded while in the background: move to the CPU before any request
                 info["backend"] = e.backend.rawValue
+                if self.kind == .rerank, let why = self.rerankSelfTest(e, info: &info) {
+                    // A GGUF whose rank head gives flat or wrong scores would silently disable reranking for
+                    // every client, so the slot is failed (visible in /health models.reranker.model_state).
+                    monitor.record("self-test failed \(name)")
+                    self.embedder = nil
+                    self.publishBackend(.none, error: nil, switched: false)
+                    info["error"] = why
+                    self.setState(.failed(why), nEmbd: 0, nCtx: 0, loadInfo: info)
+                    completion(self.state)
+                    return
+                }
                 let size = self.kind == .rerank ? "n_cls_out \(e.nClsOut)" : "n_embd \(e.nEmbd)"
                 let summary = "\(e.description), \(size), n_ctx \(e.nCtx), n_ubatch \(e.nUbatch), "
                     + "flash attn \(e.flashAttn), footprint +\(gib(UInt64(max(0, delta))))"
@@ -298,6 +323,54 @@ final class EmbeddingEngine: @unchecked Sendable {
             }
             completion(self.state)
         }
+    }
+
+    /// Fixed reranker self-test, scored after every reranker load: document 0 answers the query, the others
+    /// do not, so a working reranker must score it clearly highest.
+    static let selfTestQuery = "Where did Vaelen hide the iron seal?"
+    static let selfTestDocuments = [
+        "Vaelen buried the iron seal under the chapel altar.",
+        "Orin is owed 50 gold.",
+        "The weather turned cold in the mountains.",
+    ]
+    /// How far document 0 must score above every other document (scores of a Qwen3 reranker are P("yes")).
+    static let selfTestMargin: Float = 0.1
+
+    /// nil if `scores` (one per selfTestDocuments entry) pass the self-test, else why not.
+    static func selfTestFailure(_ scores: [Float]) -> String? {
+        guard scores.count == selfTestDocuments.count, scores.allSatisfy({ $0.isFinite }) else {
+            return "missing or non-finite scores"
+        }
+        if Set(scores).count == 1 { return "all documents got the same score" }
+        let best = scores[1...].max() ?? -Float.infinity
+        if scores[0] - best < selfTestMargin {
+            return "the relevant document 0 is not at least \(selfTestMargin) above the others"
+        }
+        return nil
+    }
+
+    /// Scores the fixed self-test example with the freshly loaded reranker. Records the scores in `info`
+    /// ("self_test", "self_test_scores"); returns nil if it passed, else the failure message. Only on `queue`.
+    private func rerankSelfTest(_ e: LlamaEmbedder, info: inout [String: Any]) -> String? {
+        let prompts = EmbeddingEngine.selfTestDocuments.map {
+            e.rerankPrompt(query: EmbeddingEngine.selfTestQuery, document: $0)
+        }
+        let failure: String
+        do {
+            let scores = try withMetalRecovery(e) { try e.rank(prompts) }
+            info["self_test_scores"] = scores.map { Double($0) }
+            guard let why = EmbeddingEngine.selfTestFailure(scores) else {
+                info["self_test"] = "passed"
+                return nil
+            }
+            let shown = scores.map { String(format: "%.4f", $0) }.joined(separator: ", ")
+            failure = "\(why) (scores [\(shown)])"
+        } catch {
+            failure = "could not score: \(error)"
+        }
+        info["self_test"] = "failed: \(failure)"
+        return "reranker self-test failed: \(failure) for the query \"\(EmbeddingEngine.selfTestQuery)\". "
+            + "This GGUF's rank head gives meaningless scores; use the default reranker URL (README: Reranker)."
     }
 
     func markLoading(_ what: String) {

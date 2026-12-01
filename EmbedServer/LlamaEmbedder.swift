@@ -14,9 +14,16 @@ enum EmbedError: Error, CustomStringConvertible {
                                     budgetBytes: UInt64)
     case backendUnavailable(String)
     case noRankHead(String)
+    case gpuWorkingSet(file: String, allocatedBytes: UInt64, limitBytes: UInt64)
 
     var description: String {
         switch self {
+        case .gpuWorkingSet(let file, let allocated, let limit):
+            return "refused \(file): with it loaded, Metal has \(gib(allocated)) allocated (weights, KV caches and "
+                + "compute buffers of both slots) but the GPU working set is \(gib(limit)) "
+                + "(recommendedMaxWorkingSetSize). Above that, Metal command buffers fail: llama.cpp then returns "
+                + "zeroed outputs once (every rerank score 0.5) and decode errors after that. Use a smaller quant "
+                + "(the default reranker URL is Q4_K_M), a smaller n_ctx, or unload the other slot (README: Reranker)."
         case .noRankHead(let file):
             return "\(file) has no rerank head (no \(ModelKind.rerank.rawValue) pooling_type in its metadata), so "
                 + "llama.cpp would return meaningless scores. Older Qwen3-Reranker GGUFs were converted before "

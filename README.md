@@ -9,7 +9,7 @@ reranker next to the embedder and answer `POST /v1/rerank` like `llama-server --
   (tag **b12864**, SHA-256 checked in CI).
 - Default model: [`Qwen3-Embedding-4B-Q8_0.gguf`](https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF), context 1024
   (configurable). Optional reranker, default
-  [`Qwen3-Reranker-4B-Q8_0.gguf`](https://huggingface.co/gorse-io/Qwen3-Reranker-4B-GGUF) (4.28 GB), context 2048.
+  [`Qwen3-Reranker-4B-Q4_K_M.gguf`](https://huggingface.co/gorse-io/Qwen3-Reranker-4B-GGUF) (2.50 GB), context 2048.
 - Target: iPad with Apple silicon, iPadOS 17+ (built for an iPad Pro M5 with 12 GB).
 - Two IPAs per release: `EmbedServer.ipa` (increased-memory-limit, use this one) and `EmbedServer-eva.ipa`
   (increased-memory-limit + extended-virtual-addressing). See [Getting more RAM](#getting-more-ram).
@@ -60,10 +60,12 @@ different model or quant are not comparable with the stored vectors, and the cli
 A second model slot holds a reranker. It is loaded next to the embedder (both mmap'd, both on Metal, each with its own
 inference queue so a rerank does not wait behind an embedding batch), switches to the CPU in the background like the
 embedder, and stays loaded across launches. Nothing is downloaded until you ask: in *Settings → Reranker* the URL field
-is pre-filled with the default, tap *Download & load* (4.28 GB). *Unload* frees it again.
+is pre-filled with the default, tap *Download & load* (2.50 GB). *Unload* frees it again.
 
 Default: [`gorse-io/Qwen3-Reranker-4B-GGUF`](https://huggingface.co/gorse-io/Qwen3-Reranker-4B-GGUF),
-`Qwen3-Reranker-4B-Q8_0.gguf`, 4,279,678,944 bytes. Qwen publishes no reranker GGUF; this conversion carries what
+`Qwen3-Reranker-4B-Q4_K_M.gguf`, 2,496,717,472 bytes (until v0.3.0 the default was the Q8_0, 4.28 GB; see
+[GPU working set](#gpu-working-set) for why it was replaced). With stock llama-server b12864 the Q4_K_M and the
+Q8_0 rank the self-test example below the same (0.9999 / 0.00004 / 0.00001). Qwen publishes no reranker GGUF; this conversion carries what
 llama.cpp's converter writes for Qwen3-Reranker (`qwen3.pooling_type = 4` (RANK), `cls.output` = the "yes"/"no" rows of
 the LM head, `tokenizer.chat_template.rerank`). Conversions made before llama.cpp supported the model (for example
 `mradermacher/Qwen3-Reranker-4B-GGUF`) lack all three and would return meaningless scores, so the app refuses a GGUF
@@ -72,7 +74,7 @@ without RANK pooling in its metadata. BERT-style rerankers with RANK pooling (bg
 ```sh
 curl http://IPAD_IP:5006/v1/rerank -H 'Content-Type: application/json' \
   -d '{"query": "What is the capital of France?", "documents": ["Paris is the capital of France.", "Bananas are yellow."], "top_n": 2}'
-# {"model":"Qwen3-Reranker-4B-Q8_0.gguf","object":"list","usage":{"prompt_tokens":...,"total_tokens":...},
+# {"model":"Qwen3-Reranker-4B-Q4_K_M.gguf","object":"list","usage":{"prompt_tokens":...,"total_tokens":...},
 #  "results":[{"index":0,"relevance_score":0.99...},{"index":1,"relevance_score":0.00...}]}
 ```
 
@@ -91,14 +93,31 @@ Behaviour matches llama-server `--reranking` (llama.cpp b12864, ported from `too
 - Score (`LLAMA_POOLING_TYPE_RANK`, `send_rerank`): the last token's hidden state times `cls.output`, softmax for
   Qwen3, and the first value is the score, so `relevance_score` is P("yes") in [0, 1]. Results are sorted by score,
   highest first (ties in input order), and cut to `top_n`.
+- Self-test: after every reranker load the app scores a fixed example (query "Where did Vaelen hide the iron seal?",
+  documents "Vaelen buried the iron seal under the chapel altar.", "Orin is owed 50 gold.", "The weather turned cold
+  in the mountains."). Unless document 0 scores at least 0.1 above both others, the model is unloaded and the slot is
+  failed with the scores in `/health` `models.reranker.model_state` (and `self_test`, `self_test_scores` in `/memory`),
+  so a GGUF with a broken rank head never serves flat scores.
 - One prompt per document, batched like embeddings (up to 8 per decode). A prompt longer than the reranker's `n_ctx`
   (default 2048, separate from the embedder's) is HTTP 400; raise it in Settings if your documents are long.
 
-Memory for the default pair on the M5 iPad (limit 12.00 GiB, 11.76 GiB available before loading anything): two
-4.28 GB (3.99 GiB) files = 7.97 GiB of weights, plus about 0.5 GiB of KV caches (Qwen3-4B: 144 MiB per 1024 tokens, so
-144 MiB for the embedder at 1024 and 288 MiB for the reranker at 2048) and compute buffers. The memory check needs
-7.97 + 1 GiB margin = 8.97 GiB, so the pair fits even if the weights count in full against the footprint. The
-measured `footprint_delta_bytes` of each model is on screen and in `/memory` (`models`).
+Memory for the default pair on the M5 iPad (limit 12.00 GiB, 11.76 GiB available before loading anything): 4.28 GB
+(3.99 GiB) + 2.50 GB (2.33 GiB) = 6.31 GiB of weights, plus about 0.4 GiB of KV caches (Qwen3-4B: 144 MiB per 1024
+tokens, so 144 MiB for the embedder at 1024 and 288 MiB for the reranker at 2048) and about 0.45 GiB of compute
+buffers. The memory check needs 6.31 + 1 GiB margin = 7.31 GiB, so the pair fits even if the weights count in full
+against the footprint. The measured `footprint_delta_bytes` of each model is on screen and in `/memory` (`models`).
+
+### GPU working set
+
+Every Metal buffer of both slots (the no-copy buffers over the mmap'd weights, KV caches, compute buffers) counts
+against the GPU working set, `recommendedMaxWorkingSetSize` = 8.00 GiB (8,589,950,976 bytes) on the 12 GB M5 iPad.
+v0.3.0's default pair (two Q8_0 files) reached 8.31 GiB (`current_allocated_bytes` 8,922,644,480). Past the working
+set, Metal command buffers fail. ggml-metal only notices the failure when it waits for the outputs, so the first
+failing decode still returns success with zeroed outputs (every rerank score exactly 0.5, softmax of two zero logits)
+and every later one fails with -3 until the context is recreated. So after each load the app compares Metal's
+`currentAllocatedSize` with the working set and refuses the model if it is over (`/memory`:
+`metal_allocated_after_bytes`, `metal_working_set_bytes`; *Skip memory check* skips this too). The default pair is
+about 6.7 GiB (the measured 8.31 GiB minus the 1.66 GiB smaller reranker file). To use a bigger reranker, shrink the embedder or the contexts first.
 
 ## Model management
 

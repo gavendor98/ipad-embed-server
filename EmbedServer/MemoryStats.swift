@@ -132,7 +132,8 @@ final class MemoryMonitor: @unchecked Sendable {
 
 /// JSON bodies for GET /health (summary) and GET /memory (full report).
 enum MemoryReport {
-    private static let metalDevice = MTLCreateSystemDefaultDevice()
+    /// Also used by EmbeddingEngine's GPU working-set check after each load.
+    static let metalDevice = MTLCreateSystemDefaultDevice()
 
     private static func sysctlInt(_ name: String) -> Any {
         var value: Int32 = 0

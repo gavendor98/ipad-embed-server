@@ -20,10 +20,13 @@ struct SlotStatus {
 @MainActor
 final class AppState: ObservableObject {
     static let defaultModelURL = "https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF/resolve/main/Qwen3-Embedding-4B-Q8_0.gguf"
-    /// Qwen3-Reranker-4B Q8_0 converted with llama.cpp's reranker support (qwen3.pooling_type = 4, cls.output
+    /// Qwen3-Reranker-4B Q4_K_M converted with llama.cpp's reranker support (qwen3.pooling_type = 4, cls.output
     /// yes/no rows, tokenizer.chat_template.rerank). Qwen publishes no reranker GGUF, and older conversions
-    /// (e.g. mradermacher) lack the rank head.
-    static let defaultRerankerURL = "https://huggingface.co/gorse-io/Qwen3-Reranker-4B-GGUF/resolve/main/Qwen3-Reranker-4B-Q8_0.gguf"
+    /// (e.g. mradermacher) lack the rank head. Q4_K_M, not Q8_0: next to the Q8_0 embedder a second 4.28 GB file
+    /// pushes Metal past the iPad's GPU working set (8 GiB on the 12 GB M5), and every rerank then scores 0.5.
+    static let defaultRerankerURL = "https://huggingface.co/gorse-io/Qwen3-Reranker-4B-GGUF/resolve/main/Qwen3-Reranker-4B-Q4_K_M.gguf"
+    /// v0.3.0's default, replaced in the URL field at launch.
+    static let oldDefaultRerankerURL = "https://huggingface.co/gorse-io/Qwen3-Reranker-4B-GGUF/resolve/main/Qwen3-Reranker-4B-Q8_0.gguf"
     static let defaultPort: UInt16 = 5006
 
     @Published var embed: SlotStatus
@@ -109,7 +112,10 @@ final class AppState: ObservableObject {
         embed = SlotStatus(urlText: defaults.string(forKey: "modelURL") ?? AppState.defaultModelURL,
                            nCtxText: String(embedConfig.nCtx), nUbatchText: String(embedConfig.nUbatch),
                            status: "starting", selected: defaults.string(forKey: "selectedModel"))
-        rerank = SlotStatus(urlText: defaults.string(forKey: AppState.key("modelURL", .rerank)) ?? AppState.defaultRerankerURL,
+        // A URL saved by v0.3.0 that is its default (the Q8_0 that overflows the GPU working set) moves to the new one.
+        var rerankURL = defaults.string(forKey: AppState.key("modelURL", .rerank)) ?? AppState.defaultRerankerURL
+        if rerankURL == AppState.oldDefaultRerankerURL { rerankURL = AppState.defaultRerankerURL }
+        rerank = SlotStatus(urlText: rerankURL,
                             nCtxText: String(rerankConfig.nCtx), nUbatchText: String(rerankConfig.nUbatch),
                             status: "not loaded", selected: defaults.string(forKey: AppState.key("selectedModel", .rerank)))
         portText = String(port)
