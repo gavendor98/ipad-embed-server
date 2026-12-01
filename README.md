@@ -2,12 +2,14 @@
 
 An iPadOS app that turns an iPad into a LAN text-embedding server. It runs a GGUF embedding model with
 [llama.cpp](https://github.com/ggml-org/llama.cpp) on the GPU (Metal, all layers offloaded) and speaks the same HTTP API as
-`llama-server --embedding --pooling last`, so existing clients only need the new host and port.
+`llama-server --embedding --pooling last`, so existing clients only need the new host and port. It can also host a
+reranker next to the embedder and answer `POST /v1/rerank` like `llama-server --reranking` (see [Reranker](#reranker)).
 
 - llama.cpp: the official Apple `llama-<tag>-xcframework.zip`, pinned in [`LLAMA_CPP_VERSION`](LLAMA_CPP_VERSION)
   (tag **b12864**, SHA-256 checked in CI).
 - Default model: [`Qwen3-Embedding-4B-Q8_0.gguf`](https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF), context 1024
-  (configurable).
+  (configurable). Optional reranker, default
+  [`Qwen3-Reranker-4B-Q8_0.gguf`](https://huggingface.co/gorse-io/Qwen3-Reranker-4B-GGUF) (4.28 GB), context 2048.
 - Target: iPad with Apple silicon, iPadOS 17+ (built for an iPad Pro M5 with 12 GB).
 - Two IPAs per release: `EmbedServer.ipa` (increased-memory-limit, use this one) and `EmbedServer-eva.ipa`
   (increased-memory-limit + extended-virtual-addressing). See [Getting more RAM](#getting-more-ram).
@@ -21,9 +23,10 @@ as `embed-server` (`_http._tcp`).
 | --- | --- | --- |
 | `POST` | `/v1/embeddings` (alias `/embeddings`) | OpenAI format. `input`: string, array of strings, array of token ids, or array of token-id arrays. Optional `encoding_format`: `float` (default) or `base64`. |
 | `POST` | `/embedding` | llama-server native format; accepts `input` or `content`. |
-| `GET` | `/health` | `{"status":"ok",...}` once the model is loaded; HTTP 503 `{"error":{"code":503,"message":"Loading model","type":"unavailable_error"},...}` while downloading/loading or after a failed load. Both also carry `memory` (the `/memory` numbers below plus the effective entitlements), `model_state` and `backend` (`metal` or `cpu`, see [Always-on behaviour](#always-on-behaviour)). |
+| `POST` | `/v1/rerank` (aliases `/rerank`, `/v1/reranking`, `/reranking`) | llama-server `--reranking` format, see [Reranker](#reranker). HTTP 501 `not_supported_error` if no reranker is loaded, 503 while it loads. |
+| `GET` | `/health` | `{"status":"ok",...}` once a model (embedder or reranker) is loaded; HTTP 503 `{"error":{"code":503,"message":"Loading model","type":"unavailable_error"},...}` while neither is ready. Both also carry `memory` (the `/memory` numbers below plus the effective entitlements), `models` (`embedder` and `reranker`: `model`, `model_state`, `ready`, `backend`, `file_bytes`, `footprint_delta_bytes`), and the embedder's `model_state` and `backend` (`metal` or `cpu`, see [Always-on behaviour](#always-on-behaviour)). A client should check `models.embedder.ready` or `models.reranker.ready` for its role. |
 | `GET` | `/memory` | Memory telemetry, see [Memory](#memory). |
-| `GET` | `/v1/models` | One entry: the GGUF file name plus `n_embd`, `n_ctx`. |
+| `GET` | `/v1/models` | The embedder (GGUF file name plus `n_embd`, `n_ctx`, `pooling: last`) first, then the reranker (`pooling: rank`) if one is loaded. |
 
 ```sh
 curl http://IPAD_IP:5006/v1/embeddings -H 'Content-Type: application/json' \
@@ -52,19 +55,70 @@ queue, one batch at a time.
 **The model must be the same one the client's index was built with** (same GGUF, same quantisation). Embeddings from a
 different model or quant are not comparable with the stored vectors, and the client must re-index if you change it.
 
+## Reranker
+
+A second model slot holds a reranker. It is loaded next to the embedder (both mmap'd, both on Metal, each with its own
+inference queue so a rerank does not wait behind an embedding batch), switches to the CPU in the background like the
+embedder, and stays loaded across launches. Nothing is downloaded until you ask: in *Settings → Reranker* the URL field
+is pre-filled with the default, tap *Download & load* (4.28 GB). *Unload* frees it again.
+
+Default: [`gorse-io/Qwen3-Reranker-4B-GGUF`](https://huggingface.co/gorse-io/Qwen3-Reranker-4B-GGUF),
+`Qwen3-Reranker-4B-Q8_0.gguf`, 4,279,678,944 bytes. Qwen publishes no reranker GGUF; this conversion carries what
+llama.cpp's converter writes for Qwen3-Reranker (`qwen3.pooling_type = 4` (RANK), `cls.output` = the "yes"/"no" rows of
+the LM head, `tokenizer.chat_template.rerank`). Conversions made before llama.cpp supported the model (for example
+`mradermacher/Qwen3-Reranker-4B-GGUF`) lack all three and would return meaningless scores, so the app refuses a GGUF
+without RANK pooling in its metadata. BERT-style rerankers with RANK pooling (bge-reranker, jina-reranker) also work.
+
+```sh
+curl http://IPAD_IP:5006/v1/rerank -H 'Content-Type: application/json' \
+  -d '{"query": "What is the capital of France?", "documents": ["Paris is the capital of France.", "Bananas are yellow."], "top_n": 2}'
+# {"model":"Qwen3-Reranker-4B-Q8_0.gguf","object":"list","usage":{"prompt_tokens":...,"total_tokens":...},
+#  "results":[{"index":0,"relevance_score":0.99...},{"index":1,"relevance_score":0.00...}]}
+```
+
+Behaviour matches llama-server `--reranking` (llama.cpp b12864, ported from `tools/server`):
+
+- Request: `query` and `documents` (Jina format), each a string or `{"text": string | [string]}`; optional `top_n`
+  (default: all documents, negative is HTTP 400) and `model` (echoed). With `texts` instead of `documents` (TEI format)
+  the response is a bare array of `{"index","score"}`, plus `"text"` with `"return_text": true`. Images are refused
+  (llama-server needs `--mmproj` for them).
+- Prompt (`format_prompt_rerank`): the GGUF's `tokenizer.chat_template.rerank` with `{query}` and `{document}`
+  replaced in one pass, tokenised with `add_special = false`, `parse_special = true`. For Qwen3-Reranker that template is
+  the system prompt "Judge whether the Document meets the requirements based on the Query and the Instruct provided...",
+  the instruct "Given a web search query, retrieve relevant passages that answer the query", then
+  `<Query>: {query}` / `<Document>: {document}` and an empty `<think>` block. GGUFs without a rerank template use
+  `[BOS] query [EOS] [SEP] document [EOS]`.
+- Score (`LLAMA_POOLING_TYPE_RANK`, `send_rerank`): the last token's hidden state times `cls.output`, softmax for
+  Qwen3, and the first value is the score, so `relevance_score` is P("yes") in [0, 1]. Results are sorted by score,
+  highest first (ties in input order), and cut to `top_n`.
+- One prompt per document, batched like embeddings (up to 8 per decode). A prompt longer than the reranker's `n_ctx`
+  (default 2048, separate from the embedder's) is HTTP 400; raise it in Settings if your documents are long.
+
+Memory for the default pair on the M5 iPad (limit 12.00 GiB, 11.76 GiB available before loading anything): two
+4.28 GB (3.99 GiB) files = 7.97 GiB of weights, plus about 0.5 GiB of KV caches (Qwen3-4B: 144 MiB per 1024 tokens, so
+144 MiB for the embedder at 1024 and 288 MiB for the reranker at 2048) and compute buffers. The memory check needs
+7.97 + 1 GiB margin = 8.97 GiB, so the pair fits even if the weights count in full against the footprint. The
+measured `footprint_delta_bytes` of each model is on screen and in `/memory` (`models`).
+
 ## Model management
 
 Models live in the app's **Documents** folder, which is visible in the Files app (*On My iPad → Embed Server*, enabled
 by `UIFileSharingEnabled` and `LSSupportsOpeningDocumentsInPlace`). You can copy any `.gguf` there from Files, a USB
 drive or a Mac/PC (Finder/iTunes file sharing). The settings panel (tap *Settings*) has:
 
-- **Model** picker: every `.gguf` in Documents with its size; picking one loads it. *Rescan* refreshes the list.
+An **Embedder** and a **Reranker** section, each with:
+
+- **Model** picker: every `.gguf` in Documents with its size; picking one loads it into that slot. *Rescan* refreshes
+  the list. The reranker section also has *Unload*.
 - **URL** field + *Download & load*: downloads a Hugging Face `.../resolve/main/<file>.gguf` link into Documents with a
-  progress bar, then loads it. *Re-download* fetches the URL again. The current model keeps serving meanwhile.
-- **Port**, **n_ctx** (64-32768, default 1024), **n_ubatch** (32-8192, default 512) + *Apply* (reloads the model).
+  progress bar, then loads it. *Re-download* fetches the URL again. The slot's current model keeps serving meanwhile.
+- **n_ctx** (64-32768, default 1024 for the embedder, 2048 for the reranker) and **n_ubatch** (32-8192, default 512).
+
+Then **Port** + *Apply* (also reloads a slot whose n_ctx/n_ubatch changed), and:
 - **Keep running in background** and **Skip memory check** toggles (below).
 
-On first launch the default model (about 4.3 GB) downloads automatically. Files from v0.1.0 (Application Support) are
+On first launch the default embedding model (about 4.3 GB) downloads automatically; the reranker only when you tap
+*Download & load* in its section. Files from v0.1.0 (Application Support) are
 moved to Documents on first start. Models are no longer deleted automatically; delete unused ones in the Files app.
 To try the 8B model, download
 `https://huggingface.co/Qwen/Qwen3-Embedding-8B-GGUF/resolve/main/Qwen3-Embedding-8B-Q6_K.gguf` (6.21 GB) and compare
@@ -75,13 +129,19 @@ says so on screen, in `/health` (`model_state`) and in `/memory`. That is delibe
 file-backed pages (the mmap'd weights) out of `phys_footprint`, but it does count `iokit_mapped` memory, and whether
 Metal's no-copy buffer over the mapping lands there could not be settled from the source. If `/memory` shows a
 `footprint_delta_bytes` far below the file size after loading a model, the weights are not counted and you can enable
-*Skip memory check* to try a bigger file. If the app is killed during a load, the next launch does not retry
+*Skip memory check* to try a bigger file. If the app is killed during a load, the next launch does not retry that slot
 automatically (it shows "the previous load ... did not finish"); pick a model to try again.
+
+With both slots in use the check covers both models: the two loads run one after the other, and the second needs
+new file + other file + 1 GiB <= `os_proc_available_memory()` + the footprint the other model's load added. If the
+weights count in the footprint, that is the single-file check again (available already excludes the other model); if
+they do not, both files must fit in what is left. A refusal names both files and sizes.
 
 ## Always-on behaviour
 
 While the app is in the foreground it disables Auto-Lock, shows a black screen at low brightness (the *Dim screen* toggle
-sets 5% or 50%) with `IP:port`, model, request count, last latency, memory and entitlements. Without keep-alive iOS
+sets 5% or 50%) with `IP:port`, then for the embedder and the reranker the model, state, load summary (footprint),
+backend, request count and last latency, then memory and entitlements. Without keep-alive iOS
 stops network listeners when an app goes to the background, so the listener restarts each time the app returns to
 the foreground.
 
@@ -111,7 +171,8 @@ fails with `BackgroundExecutionNotPermitted`, which llama.cpp reported as `llama
 On `UIApplication.didEnterBackground` the app switches to a CPU llama context over the same mmap'd GGUF (no GPU
 layers, no weight repacking, so the weights are not copied); on `willEnterForeground` it switches back to a fresh Metal
 context. Requests that arrive during a switch wait for it instead of failing. If the CPU context cannot be created,
-embedding requests get HTTP 503 `unavailable_error` with the reason. The current backend is on screen (*backend* row),
+embedding requests get HTTP 503 `unavailable_error` with the reason. The reranker slot switches the same way (rerank
+requests too). The current backend of each model is on screen (*backend* line under it),
 in `/health` (`backend`: `metal` or `cpu`) and in `/memory` (`backend`, `backend_info`).
 
 Info.plist has `NSLocalNetworkUsageDescription` and `NSBonjourServices = [_http._tcp]`. On first launch, accept the
@@ -134,6 +195,8 @@ assumed:
 | `kernel_sysctl` | `kern.max_task_pmem`, `kern.entitled_max_task_pmem`, `kern.memorystatus_swap_all_apps` if the sandbox allows reading them (else `null`). |
 | `model` | Load parameters (`n_ctx`, `n_ubatch`, `flash_attn`, `load_mode`, `causal_attn`), `memory_check`, `footprint_before/after/delta_bytes`, and llama.cpp's own buffer-size log lines. |
 | `backend`, `backend_info` | `metal` or `cpu` (`none` before a model is loaded), the requested backend, the last switch error, the number of switches and the CPU thread count. |
+| `reranker` | `model`, `model_state`, `backend`, `backend_info` as above for the reranker slot (`model` also has `n_cls_out` and `rerank_template`). `model`, `model_state` and `backend` at the top level stay the embedder's. |
+| `models` | Per slot (`embedder`, `reranker`): file name, state, backend, `file_bytes`, `footprint_delta_bytes`; plus `total_file_bytes` and `total_footprint_delta_bytes`. |
 | `events` | Snapshots at launch, before/after each load, after every batch, on errors and on backgrounding. They are also logged to os_log (subsystem `io.github.gavendor98.embedserver`, category `memory`). |
 
 ```sh

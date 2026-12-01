@@ -10,10 +10,22 @@ enum EmbedError: Error, CustomStringConvertible {
     case decodeFailed(Int32)
     case noEmbedding
     case insufficientMemory(file: String, fileBytes: UInt64, availableBytes: UInt64)
+    case insufficientMemoryTogether(file: String, fileBytes: UInt64, other: String, otherBytes: UInt64,
+                                    budgetBytes: UInt64)
     case backendUnavailable(String)
+    case noRankHead(String)
 
     var description: String {
         switch self {
+        case .noRankHead(let file):
+            return "\(file) has no rerank head (no \(ModelKind.rerank.rawValue) pooling_type in its metadata), so "
+                + "llama.cpp would return meaningless scores. Older Qwen3-Reranker GGUFs were converted before "
+                + "llama.cpp supported them; use a newer conversion such as the default reranker URL (README: Reranker)."
+        case .insufficientMemoryTogether(let file, let size, let other, let otherSize, let budget):
+            return "refused to load \(file): together with \(other) the two files need \(gib(size + otherSize)) "
+                + "plus 1 GiB margin, but only \(gib(budget)) is available to this app for weights that are not "
+                + "counted in phys_footprint (os_proc_available_memory plus what \(other) already adds to the "
+                + "footprint). Unload or shrink one model, or turn on 'Skip memory check' (README: Memory check)."
         case .backendUnavailable(let why):
             return "no inference backend: \(why). iOS forbids Metal (GPU) work while the app is in the background "
                 + "or the iPad is locked, and the CPU fallback could not be created. Bring the app to the foreground "
@@ -50,9 +62,18 @@ enum EmbedError: Error, CustomStringConvertible {
     }
 }
 
+/// What a model slot serves. The raw value is the pooling name used in /v1/models and /health.
+enum ModelKind: String {
+    case embedding = "last" // llama-server --embedding --pooling last
+    case rerank = "rank"    // llama-server --reranking (LLAMA_POOLING_TYPE_RANK)
+
+    var label: String { self == .embedding ? "embedder" : "reranker" }
+}
+
 /// Thin wrapper around llama.cpp that reproduces
-/// `llama-server --embedding --pooling last` (euclidean normalisation, embd_normalize = 2).
-/// Not thread safe: every call must happen on EmbeddingEngine's serial queue.
+/// `llama-server --embedding --pooling last` (euclidean normalisation, embd_normalize = 2), or for a reranker
+/// `llama-server --reranking` (pooling RANK, score = first classifier output, prompt from the GGUF's rerank template).
+/// Not thread safe: every call must happen on its EmbeddingEngine's serial queue.
 ///
 /// Memory layout (llama.cpp b12864, checked against its source):
 ///  - weights: load_mode MMAP maps the GGUF read-only with MAP_SHARED and Metal wraps the mapping with
@@ -78,6 +99,11 @@ final class LlamaEmbedder {
 
         static let ctxRange: ClosedRange<UInt32> = 64...32768
         static let ubatchRange: ClosedRange<UInt32> = 32...8192
+
+        /// Reranker prompts are query + document + about 80 template tokens, so its default context is larger.
+        static func defaults(for kind: ModelKind) -> Config {
+            kind == .rerank ? Config(nCtx: 2048, nUbatch: 512) : Config()
+        }
     }
 
     static let maxSequences: UInt32 = 8
@@ -113,8 +139,13 @@ final class LlamaEmbedder {
     let causalAttn: Bool
     let flashAttn: String
     let description: String
+    let kind: ModelKind
+    /// llama_model_n_cls_out (rerankers: 2 for Qwen3, labels yes/no).
+    let nClsOut: Int
+    /// The GGUF's tokenizer.chat_template.rerank (Qwen3-Reranker), nil if the model has none.
+    let rerankTemplate: String?
 
-    init(path: String, config: Config) throws {
+    init(path: String, config: Config, kind: ModelKind = .embedding) throws {
         LlamaLog.install()
         LlamaLog.reset()
         _ = LlamaEmbedder.backendOnce
@@ -127,6 +158,10 @@ final class LlamaEmbedder {
             let why = LlamaLog.lastError().map { ": \($0)" } ?? ""
             throw EmbedError.modelLoadFailed((path as NSString).lastPathComponent + why)
         }
+        if kind == .rerank && !LlamaEmbedder.hasRankPooling(model) {
+            llama_model_free(model)
+            throw EmbedError.noRankHead((path as NSString).lastPathComponent)
+        }
 
         let nCtx = min(max(config.nCtx, Config.ctxRange.lowerBound), Config.ctxRange.upperBound)
         var cp = llama_context_default_params()
@@ -138,7 +173,9 @@ final class LlamaEmbedder {
         cp.n_seq_max = LlamaEmbedder.maxSequences
         cp.kv_unified = true // every sequence may use the full context
         cp.embeddings = true
-        cp.pooling_type = LLAMA_POOLING_TYPE_LAST
+        // --reranking sets embeddings = true and pooling RANK: the graph pools the last token (causal model),
+        // applies cls.output (the "yes"/"no" rows of the LM head) and, for Qwen3, a softmax.
+        cp.pooling_type = kind == .rerank ? LLAMA_POOLING_TYPE_RANK : LLAMA_POOLING_TYPE_LAST
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO // llama.cpp probes the Metal kernel and falls back
         cp.n_threads = LlamaEmbedder.performanceCores // only used by ops on the CPU backend
         cp.n_threads_batch = LlamaEmbedder.performanceCores
@@ -170,10 +207,28 @@ final class LlamaEmbedder {
         self.nSeqMax = Int(llama_n_seq_max(ctx))
         self.causalAttn = llama_get_causal_attn(ctx)
         self.flashAttn = LlamaLog.flashAttentionStatus()
+        self.kind = kind
+        self.nClsOut = Int(llama_model_n_cls_out(model))
+        self.rerankTemplate = llama_model_chat_template(model, "rerank").map { String(cString: $0) }
 
         var buf = [CChar](repeating: 0, count: 256)
         _ = llama_model_desc(model, &buf, buf.count)
         self.description = String(cString: buf)
+    }
+
+    /// GGUF metadata value, nil if the key is missing.
+    private static func meta(_ model: OpaquePointer, _ key: String) -> String? {
+        var buf = [CChar](repeating: 0, count: 128)
+        guard llama_model_meta_val_str(model, key, &buf, buf.count) >= 0 else { return nil }
+        return String(cString: buf)
+    }
+
+    /// True if the GGUF says `<arch>.pooling_type = 4` (RANK). llama.cpp's converter writes it together with
+    /// cls.output and the classifier labels; Qwen3-Reranker GGUFs converted before that support lack all three
+    /// and would only produce softmax noise over the hidden state.
+    private static func hasRankPooling(_ model: OpaquePointer) -> Bool {
+        guard let arch = meta(model, "general.architecture") else { return false }
+        return meta(model, "\(arch).pooling_type") == String(LLAMA_POOLING_TYPE_RANK.rawValue)
     }
 
     deinit {
@@ -281,25 +336,95 @@ final class LlamaEmbedder {
         }
     }
 
-    /// Tokenise like llama-server: add_special = true, parse_special = true.
-    func tokenize(_ text: String) -> [llama_token] {
+    /// Tokenise like llama-server. Embeddings: add_special = true, parse_special = true. The rerank prompt is
+    /// tokenised with add_special = false, parse_special = true (tokenize_input_subprompt in format_prompt_rerank),
+    /// query and document of the template-less fallback with both false.
+    func tokenize(_ text: String, addSpecial: Bool = true, parseSpecial: Bool = true) -> [llama_token] {
         let bytes = Array(text.utf8CString) // NUL terminated
         let len = Int32(bytes.count - 1)
         var capacity = Int(len) + 16
         var tokens = [llama_token](repeating: 0, count: capacity)
-        var n = llama_tokenize(vocab, bytes, len, &tokens, Int32(capacity), true, true)
+        var n = llama_tokenize(vocab, bytes, len, &tokens, Int32(capacity), addSpecial, parseSpecial)
         if n < 0 && n != Int32.min {
             capacity = Int(-n)
             tokens = [llama_token](repeating: 0, count: capacity)
-            n = llama_tokenize(vocab, bytes, len, &tokens, Int32(capacity), true, true)
+            n = llama_tokenize(vocab, bytes, len, &tokens, Int32(capacity), addSpecial, parseSpecial)
         }
         return n > 0 ? Array(tokens.prefix(Int(n))) : []
     }
 
+    /// Port of format_rerank_template() from llama.cpp tools/server/server-common.cpp: replaces every
+    /// "{query}" and "{document}" in one left-to-right pass (replaced text is not scanned again).
+    static func formatRerankTemplate(_ tmpl: String, query: String, doc: String) -> String {
+        let t = Array(tmpl.utf8)
+        let q = Array("{query}".utf8), d = Array("{document}".utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(t.count)
+        var pos = 0
+        while pos < t.count {
+            if t[pos...].starts(with: q) {
+                out += Array(query.utf8)
+                pos += q.count
+            } else if t[pos...].starts(with: d) {
+                out += Array(doc.utf8)
+                pos += d.count
+            } else {
+                out.append(t[pos])
+                pos += 1
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// Port of the text-only path of format_prompt_rerank() (llama.cpp tools/server/server-common.cpp, b12864).
+    /// With the GGUF's rerank template (Qwen3-Reranker): template with {query}/{document} substituted, tokenised
+    /// with add_special = false, parse_special = true. Without one (BERT-style rerankers):
+    /// [BOS] query [EOS] [SEP] doc [EOS], each special token only if the vocab says to add it.
+    func rerankPrompt(query: String, document: String) -> [llama_token] {
+        if let tmpl = rerankTemplate {
+            let prompt = LlamaEmbedder.formatRerankTemplate(tmpl, query: query, doc: document)
+            return tokenize(prompt, addSpecial: false, parseSpecial: true)
+        }
+        let queryTokens = tokenize(query, addSpecial: false, parseSpecial: false)
+        let docTokens = tokenize(document, addSpecial: false, parseSpecial: false)
+        var eos = llama_vocab_eos(vocab)
+        if eos == LLAMA_TOKEN_NULL { eos = llama_vocab_sep(vocab) }
+        var result: [llama_token] = []
+        if llama_vocab_get_add_bos(vocab) { result.append(llama_vocab_bos(vocab)) }
+        result += queryTokens
+        if llama_vocab_get_add_eos(vocab) { result.append(eos) }
+        if llama_vocab_get_add_sep(vocab) { result.append(llama_vocab_sep(vocab)) }
+        result += docTokens
+        if llama_vocab_get_add_eos(vocab) { result.append(eos) }
+        return result
+    }
+
     /// Embeds every prompt; output order matches input order.
-    /// Short prompts are packed into one batch on distinct sequence ids,
-    /// prompts longer than the batch are processed alone in chunks (valid for last-token pooling).
     func embed(_ prompts: [[llama_token]]) throws -> [[Float]] {
+        try run(prompts) { (seq: Int32, _: Int32) throws -> [Float] in try self.pooled(seq: seq) }
+    }
+
+    /// Rerank score of every prompt (from rerankPrompt), in input order. Port of send_rerank() in llama.cpp
+    /// tools/server/server-context.cpp: the score is the first value of the sequence's pooled output
+    /// (llama_get_embeddings_seq, else llama_get_embeddings_ith of its output token), -1e6 if neither exists.
+    /// For Qwen3-Reranker that value is softmax(cls.output x last hidden state)[0] = P("yes").
+    func rank(_ prompts: [[llama_token]]) throws -> [Float] {
+        try run(prompts) { (seq: Int32, outputIndex: Int32) throws -> Float in
+            var embd = llama_get_embeddings_seq(self.ctx, seq)
+            if embd == nil { embd = llama_get_embeddings_ith(self.ctx, outputIndex) }
+            guard let embd else {
+                MemoryMonitor.shared.record("rerank: failed to get embeddings, seq_id = \(seq)")
+                return -1e6
+            }
+            return embd[0]
+        }
+    }
+
+    /// Runs every prompt and extracts one result per prompt with `extract(seq, batch index of its output token)`.
+    /// Short prompts are packed into one batch on distinct sequence ids, prompts longer than the batch are
+    /// processed alone in chunks (valid for last-token pooling and for causal RANK pooling, which also reads the
+    /// last token; llama-server allows splitting both).
+    private func run<T>(_ prompts: [[llama_token]], extract: (Int32, Int32) throws -> T) throws -> [T] {
         guard ctx != nil, batch != nil else {
             throw EmbedError.backendUnavailable(backendError ?? "no llama context")
         }
@@ -308,14 +433,14 @@ final class LlamaEmbedder {
             if p.count > nCtx { throw EmbedError.tooLarge(tokens: p.count, limit: nCtx) }
         }
 
-        var results = [[Float]](repeating: [], count: prompts.count)
+        var results = [T?](repeating: nil, count: prompts.count)
         var group: [Int] = []
         var groupTokens = 0
 
         func flush() throws {
             guard !group.isEmpty else { return }
-            let out = try runGroup(group.map { prompts[$0] })
-            for (k, idx) in group.enumerated() { results[idx] = out[k] }
+            let outputs = try runGroup(group.map { prompts[$0] })
+            for (k, idx) in group.enumerated() { results[idx] = try extract(Int32(k), outputs[k]) }
             group.removeAll()
             groupTokens = 0
         }
@@ -323,7 +448,8 @@ final class LlamaEmbedder {
         for (i, p) in prompts.enumerated() {
             if p.count > nBatch {
                 try flush()
-                results[i] = try runLong(p)
+                let output = try runLong(p)
+                results[i] = try extract(0, output)
                 continue
             }
             if groupTokens + p.count > nBatch || group.count >= nSeqMax {
@@ -333,7 +459,7 @@ final class LlamaEmbedder {
             groupTokens += p.count
         }
         try flush()
-        return results
+        return results.map { $0! }
     }
 
     private func clearMemory() {
@@ -342,12 +468,15 @@ final class LlamaEmbedder {
         }
     }
 
-    private func add(_ token: llama_token, pos: Int, seq: Int32, output: Bool) throws {
+    /// Adds a token and returns its index in the batch.
+    @discardableResult
+    private func add(_ token: llama_token, pos: Int, seq: Int32, output: Bool) throws -> Int32 {
         let idx = llama_batch_ext_add_token(batch, seq, token)
         if idx < 0 { throw EmbedError.batchFailed }
         let positions: [llama_pos] = [llama_pos(pos), 0, 0, 0]
         _ = llama_batch_ext_set_pos(batch, idx, positions)
         _ = llama_batch_ext_set_output_embd(batch, idx, output)
+        return idx
     }
 
     private func process(tokens: Int, sequences: Int) throws {
@@ -361,31 +490,40 @@ final class LlamaEmbedder {
         return LlamaEmbedder.normalize(UnsafeBufferPointer(start: ptr, count: nEmbd))
     }
 
-    private func runGroup(_ group: [[llama_token]]) throws -> [[Float]] {
+    /// Decodes the group (sequence k = group[k]) and returns the batch index of each sequence's output token.
+    private func runGroup(_ group: [[llama_token]]) throws -> [Int32] {
         clearMemory()
         llama_batch_ext_clear(batch)
+        var outputs: [Int32] = []
         for (s, tokens) in group.enumerated() {
             for (j, t) in tokens.enumerated() {
-                try add(t, pos: j, seq: Int32(s), output: j == tokens.count - 1)
+                let last = j == tokens.count - 1
+                let idx = try add(t, pos: j, seq: Int32(s), output: last)
+                if last { outputs.append(idx) }
             }
         }
         try process(tokens: group.reduce(0) { $0 + $1.count }, sequences: group.count)
-        return try (0..<group.count).map { try pooled(seq: Int32($0)) }
+        return outputs
     }
 
-    private func runLong(_ tokens: [llama_token]) throws -> [Float] {
+    /// Decodes one long prompt in chunks on sequence 0; returns the batch index of its output token in the
+    /// last chunk.
+    private func runLong(_ tokens: [llama_token]) throws -> Int32 {
         clearMemory()
         var off = 0
+        var output: Int32 = 0
         while off < tokens.count {
             let end = min(off + nBatch, tokens.count)
             llama_batch_ext_clear(batch)
             for j in off..<end {
-                try add(tokens[j], pos: j, seq: 0, output: j == tokens.count - 1)
+                let last = j == tokens.count - 1
+                let idx = try add(tokens[j], pos: j, seq: 0, output: last)
+                if last { output = idx }
             }
             try process(tokens: end - off, sequences: 1)
             off = end
         }
-        return try pooled(seq: 0)
+        return output
     }
 
     /// Port of common_embd_normalize(..., embd_norm = 2) from llama.cpp common/common.cpp.

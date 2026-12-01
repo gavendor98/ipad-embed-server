@@ -37,27 +37,16 @@ struct ContentView: View {
                     .foregroundStyle(Color(white: 0.75))
                     .minimumScaleFactor(0.4)
                     .lineLimit(1)
-                row("status", state.status)
                 row("listener", state.listenerStatus)
-                row("model", state.modelName)
-                if !state.modelInfo.isEmpty { row("", state.modelInfo) }
-                row("backend", state.backendLine)
-                if let p = state.downloadProgress {
-                    ProgressView(value: p) {
-                        Text(String(format: "downloading %.1f%%", p * 100))
-                            .foregroundStyle(Color(white: 0.5))
-                    }
-                    .tint(Color(white: 0.5))
-                }
-                row("requests", String(state.requestsServed))
-                row("last latency", state.lastLatencyMs.map { String(format: "%.0f ms", $0) } ?? "-")
+                slotRows("embedder", state.embed)
+                slotRows("reranker", state.rerank)
                 row("memory", state.memoryLine)
                 row("entitlements", state.entitlementLine)
                 row("background", state.keepAliveStatus)
 
                 Spacer()
 
-                if showSettings { ScrollView { settings }.frame(maxHeight: 420) }
+                if showSettings { ScrollView { settings }.frame(maxHeight: 560) }
 
                 HStack(spacing: 24) {
                     Button(showSettings ? "Hide settings" : "Settings") { showSettings.toggle() }
@@ -105,51 +94,83 @@ struct ContentView: View {
         .onReceive(memoryTimer) { _ in state.refreshMemory() }
     }
 
-    private var modelSelection: Binding<String> {
-        Binding(get: { state.selectedModel ?? "" }, set: { state.select($0) })
+    /// Status rows of one slot: name and state, load summary (footprint), backend, download progress, requests.
+    @ViewBuilder
+    private func slotRows(_ label: String, _ s: SlotStatus) -> some View {
+        row(label, "\(s.modelName) · \(s.status)")
+        if !s.modelInfo.isEmpty { row("", s.modelInfo) }
+        row("", "backend \(s.backendLine)")
+        if let p = s.downloadProgress {
+            ProgressView(value: p) {
+                Text(String(format: "downloading %.1f%%", p * 100))
+                    .foregroundStyle(Color(white: 0.5))
+            }
+            .tint(Color(white: 0.5))
+        }
+        row("", "requests \(s.requests) · last latency "
+            + (s.lastLatencyMs.map { String(format: "%.0f ms", $0) } ?? "-"))
+    }
+
+    private func slotText(_ kind: ModelKind, _ field: WritableKeyPath<SlotStatus, String>) -> Binding<String> {
+        Binding(get: { state.slot(kind)[keyPath: field] }, set: { v in state.update(kind) { $0[keyPath: field] = v } })
+    }
+
+    /// Picker, URL download and n_ctx/n_ubatch of one slot.
+    @ViewBuilder
+    private func slotSettings(_ kind: ModelKind) -> some View {
+        let s = state.slot(kind)
+        let title = kind == .embedding
+            ? "Embedder (must match the client's index)"
+            : "Reranker (POST /v1/rerank; needs a GGUF with a rerank head, see README)"
+        Text(title).foregroundStyle(Color(white: 0.7))
+        HStack {
+            Picker(kind.label, selection: Binding(get: { s.selected ?? "" }, set: { state.select($0, kind) })) {
+                if s.selected == nil || !state.localModels.contains(where: { $0.name == s.selected }) {
+                    Text(state.localModels.isEmpty ? "no .gguf in Documents" : "choose a model").tag(s.selected ?? "")
+                }
+                ForEach(state.localModels) { m in
+                    Text("\(m.name)  \(gib(m.bytes))").tag(m.name)
+                }
+            }
+            .pickerStyle(.menu)
+            Spacer()
+            if kind == .rerank { Button("Unload") { state.unload(kind) } }
+        }
+        TextField("https://huggingface.co/.../model.gguf", text: slotText(kind, \.urlText))
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .keyboardType(.URL)
+            .focused($editing)
+            .textFieldStyle(.roundedBorder)
+        HStack {
+            Text("n_ctx").foregroundStyle(Color(white: 0.5))
+            numberField(kind == .rerank ? "2048" : "1024", slotText(kind, \.nCtxText))
+            Text("n_ubatch").foregroundStyle(Color(white: 0.5))
+            numberField("512", slotText(kind, \.nUbatchText))
+            Spacer()
+            Button("Re-download") { state.redownload(kind) }
+            Button("Download & load") {
+                editing = false
+                state.downloadURL(kind)
+            }
+            .buttonStyle(.bordered)
+        }
     }
 
     private var settings: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Model (.gguf files in this app's Documents folder, see Files → On My iPad → Embed Server)")
-                .foregroundStyle(Color(white: 0.5))
             HStack {
-                Picker("Model", selection: modelSelection) {
-                    if state.selectedModel == nil || !state.localModels.contains(where: { $0.name == state.selectedModel }) {
-                        Text(state.localModels.isEmpty ? "no .gguf in Documents" : "choose a model").tag(state.selectedModel ?? "")
-                    }
-                    ForEach(state.localModels) { m in
-                        Text("\(m.name)  \(gib(m.bytes))").tag(m.name)
-                    }
-                }
-                .pickerStyle(.menu)
+                Text("Models: .gguf files in this app's Documents folder (Files → On My iPad → Embed Server), or a URL to download there")
+                    .foregroundStyle(Color(white: 0.5))
                 Spacer()
                 Button("Rescan") { state.refreshModels() }
             }
-            Text("Or download a GGUF URL into Documents (must match the client's index)")
-                .foregroundStyle(Color(white: 0.5))
-            TextField("https://huggingface.co/.../model.gguf", text: $state.modelURLText)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.URL)
-                .focused($editing)
-                .textFieldStyle(.roundedBorder)
-            HStack {
-                Spacer()
-                Button("Re-download") { state.redownload() }
-                Button("Download & load") {
-                    editing = false
-                    state.downloadURL()
-                }
-                .buttonStyle(.bordered)
-            }
+            slotSettings(.embedding)
+            slotSettings(.rerank)
             HStack {
                 Text("Port").foregroundStyle(Color(white: 0.5))
                 numberField("5006", $state.portText)
-                Text("n_ctx").foregroundStyle(Color(white: 0.5))
-                numberField("1024", $state.nCtxText)
-                Text("n_ubatch").foregroundStyle(Color(white: 0.5))
-                numberField("512", $state.nUbatchText)
+                Text("(Apply also reloads a model whose n_ctx/n_ubatch changed)").foregroundStyle(Color(white: 0.5))
                 Spacer()
                 Button("Apply") {
                     editing = false
@@ -166,7 +187,7 @@ struct ContentView: View {
             .pickerStyle(.segmented)
             .disabled(!state.screenOffEnabled)
             Toggle("Keep running in background (silent audio, uses more battery)", isOn: $state.keepAliveInBackground)
-            Toggle("Skip memory check before loading (GGUF size vs available memory - 1 GiB)", isOn: $state.skipMemoryCheck)
+            Toggle("Skip memory check before loading (both GGUFs vs available memory - 1 GiB)", isOn: $state.skipMemoryCheck)
         }
         .font(.body.monospaced())
     }

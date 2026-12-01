@@ -1,7 +1,8 @@
 import Foundation
 import llama
 
-/// Owns the loaded model and serialises all inference on one queue.
+/// Owns one model slot (the embedder or the reranker) and serialises its inference on its own queue, so a
+/// rerank request does not wait for an embedding batch and vice versa (both share the GPU).
 final class EmbeddingEngine: @unchecked Sendable {
     enum State: Equatable {
         case empty
@@ -22,7 +23,14 @@ final class EmbeddingEngine: @unchecked Sendable {
     /// Bytes kept free on top of the GGUF size when checking os_proc_available_memory before a load.
     static let memoryMargin: UInt64 = 1 << 30
 
-    let queue = DispatchQueue(label: "embedserver.inference", qos: .userInitiated)
+    /// Held by a slot from its memory check until its load finishes, so the two slots never check and load at
+    /// the same time (each check must see the other model fully loaded or not at all).
+    private static let loadLock = NSLock()
+
+    let kind: ModelKind
+    let queue: DispatchQueue
+    /// The other slot, for the combined memory check.
+    weak var peer: EmbeddingEngine?
 
     private let lock = NSLock()
     private var _state: State = .empty
@@ -30,12 +38,39 @@ final class EmbeddingEngine: @unchecked Sendable {
     private var _nEmbd = 0
     private var _nCtx = 0
     private var _loadInfo: [String: Any] = [:]
+    private var _fileBytes: UInt64 = 0 // GGUF size of the loaded model, 0 if none
+    private var _footprintDelta: Int64 = 0 // phys_footprint added by loading it
     private var _wantCPU = false // app is in the background: Metal command buffers would be refused
     private var _backend = LlamaEmbedder.Backend.none
     private var _backendError: String?
     private var _backendSwitches = 0
     private var embedder: LlamaEmbedder? // only touched on `queue`
     private var metalNeedsReset = false // only touched on `queue`
+
+    init(kind: ModelKind) {
+        self.kind = kind
+        queue = DispatchQueue(label: "embedserver.inference.\(kind.label)", qos: .userInitiated)
+    }
+
+    /// The loaded model's GGUF size and the phys_footprint its load added (both 0 when nothing is loaded).
+    var loadedBytes: (file: UInt64, footprintDelta: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        return (_fileBytes, _footprintDelta)
+    }
+
+    /// One slot for GET /health and /memory: model, state, backend and memory numbers.
+    var summary: [String: Any] {
+        let loaded = loadedBytes
+        return [
+            "model": modelName,
+            "model_state": state.text,
+            "ready": isReady,
+            "pooling": kind.rawValue,
+            "backend": backend,
+            "file_bytes": loaded.file,
+            "footprint_delta_bytes": loaded.footprintDelta,
+        ]
+    }
 
     /// "metal", "cpu", or "none" (no model, or no backend could be created).
     var backend: String {
@@ -123,23 +158,38 @@ final class EmbeddingEngine: @unchecked Sendable {
         return _nCtx
     }
 
-    /// Parameters and measured memory of the last load attempt, for GET /memory.
+    /// Parameters and measured memory of the last load attempt, for GET /memory. `llama_log` holds llama.cpp's
+    /// memory-related log lines from this slot's load.
     var loadInfo: [String: Any] {
         lock.lock(); defer { lock.unlock() }
-        var info = _loadInfo
-        info["llama_log"] = LlamaLog.memoryLines()
-        return info
+        return _loadInfo
     }
 
     private func setState(_ s: State, name: String? = nil, nEmbd: Int? = nil, nCtx: Int? = nil,
-                          loadInfo: [String: Any]? = nil) {
+                          loadInfo: [String: Any]? = nil, loaded: (UInt64, Int64)? = nil) {
         lock.lock()
         _state = s
         if let name { _modelName = name }
         if let nEmbd { _nEmbd = nEmbd }
         if let nCtx { _nCtx = nCtx }
         if let loadInfo { _loadInfo = loadInfo }
+        if let loaded {
+            _fileBytes = loaded.0
+            _footprintDelta = loaded.1
+        }
         lock.unlock()
+    }
+
+    /// Frees the model (if any) and empties the slot. Completion runs on the inference queue.
+    func unload(completion: @escaping () -> Void) {
+        queue.async {
+            self.embedder = nil
+            self.metalNeedsReset = false
+            self.publishBackend(.none, error: nil, switched: false)
+            MemoryMonitor.shared.record("unloaded \(self.kind.label)")
+            self.setState(.empty, name: "", nEmbd: 0, nCtx: 0, loadInfo: [:], loaded: (0, 0))
+            completion()
+        }
     }
 
     /// Frees the current model (if any) and loads `url`. Completion runs on the inference queue.
@@ -150,20 +200,34 @@ final class EmbeddingEngine: @unchecked Sendable {
     /// memory, and whether Metal's no-copy wrapping of the mmap'd weights lands there is only known by
     /// measuring (see footprint_delta_bytes in GET /memory). A load that overshoots the limit gets the app
     /// killed, so refusing is the safe default.
+    ///
+    /// With the other slot loaded the check covers both models: new file + other file + margin must fit in
+    /// available + the footprint the other model's load added. If the weights are counted in phys_footprint
+    /// (delta about the file size) that is the single-file check again, since available already excludes the
+    /// other model; if they are not counted, both files must fit in what is left.
     func load(url: URL, config: LlamaEmbedder.Config, skipMemoryCheck: Bool, completion: @escaping (State) -> Void) {
         let name = url.lastPathComponent
         setState(.loading(name), name: name)
         queue.async {
+            EmbeddingEngine.loadLock.lock()
+            defer { EmbeddingEngine.loadLock.unlock() }
             self.embedder = nil // free the old model before allocating the new one
             self.metalNeedsReset = false
             self.publishBackend(.none, error: nil, switched: false)
+            self.setState(.loading(name), loaded: (0, 0))
             let monitor = MemoryMonitor.shared
-            let before = monitor.record("before load \(name)")
+            let before = monitor.record("before load \(self.kind.label) \(name)")
             let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
             let fileBytes = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+            let other = self.peer?.loadedBytes ?? (file: 0, footprintDelta: 0)
+            let otherName = self.peer?.modelName ?? ""
+            let budget = before.availableBytes + UInt64(max(0, other.footprintDelta))
             var info: [String: Any] = [
+                "slot": self.kind.label,
                 "file": name,
                 "file_bytes": fileBytes,
+                "other_model_file_bytes": other.file,
+                "other_model_footprint_delta_bytes": other.footprintDelta,
                 "requested_n_ctx": config.nCtx,
                 "requested_n_ubatch": config.nUbatch,
                 "load_mode": "mmap",
@@ -176,20 +240,23 @@ final class EmbeddingEngine: @unchecked Sendable {
                 info["memory_check"] = "skipped (setting)"
             } else if before.availableBytes == 0 {
                 info["memory_check"] = "not possible (os_proc_available_memory returned 0)"
-            } else if fileBytes + EmbeddingEngine.memoryMargin > before.availableBytes {
-                let why = EmbedError.insufficientMemory(file: name, fileBytes: fileBytes,
-                                                        availableBytes: before.availableBytes).description
+            } else if fileBytes + other.file + EmbeddingEngine.memoryMargin > budget {
+                let why = other.file > 0
+                    ? EmbedError.insufficientMemoryTogether(file: name, fileBytes: fileBytes, other: otherName,
+                                                            otherBytes: other.file, budgetBytes: budget).description
+                    : EmbedError.insufficientMemory(file: name, fileBytes: fileBytes,
+                                                    availableBytes: before.availableBytes).description
                 info["memory_check"] = "refused"
                 monitor.record("load refused \(name)")
                 self.setState(.failed(why), nEmbd: 0, nCtx: 0, loadInfo: info)
                 completion(self.state)
                 return
             } else {
-                info["memory_check"] = "passed"
+                info["memory_check"] = other.file > 0 ? "passed (both models)" : "passed"
             }
             let start = Date()
             do {
-                let e = try LlamaEmbedder(path: url.path, config: config)
+                let e = try LlamaEmbedder(path: url.path, config: config, kind: self.kind)
                 e.onBatch = { tokens, seqs in
                     monitor.record("after batch: \(tokens) tokens, \(seqs) sequences")
                 }
@@ -203,20 +270,30 @@ final class EmbeddingEngine: @unchecked Sendable {
                 info["causal_attn"] = e.causalAttn
                 info["flash_attn"] = e.flashAttn
                 info["description"] = e.description
+                info["pooling"] = self.kind.rawValue
+                if self.kind == .rerank {
+                    info["n_cls_out"] = e.nClsOut
+                    info["rerank_template"] = e.rerankTemplate.map { $0 as Any } ?? NSNull()
+                }
+                let delta = Int64(after.footprintBytes) - Int64(before.footprintBytes)
                 info["footprint_after_bytes"] = after.footprintBytes
-                info["footprint_delta_bytes"] = Int64(after.footprintBytes) - Int64(before.footprintBytes)
+                info["footprint_delta_bytes"] = delta
                 info["external_after_bytes"] = after.externalBytes
                 info["available_after_bytes"] = after.availableBytes
+                info["llama_log"] = LlamaLog.memoryLines()
                 self.embedder = e
                 self.publishBackend(e.backend, error: nil, switched: false)
                 self.applyBackend() // loaded while in the background: move to the CPU before any request
                 info["backend"] = e.backend.rawValue
-                let summary = "\(e.description), n_embd \(e.nEmbd), n_ctx \(e.nCtx), n_ubatch \(e.nUbatch), "
-                    + "flash attn \(e.flashAttn), footprint +\(gib(UInt64(max(0, Int64(after.footprintBytes) - Int64(before.footprintBytes)))))"
-                self.setState(.ready(summary), nEmbd: e.nEmbd, nCtx: e.nCtx, loadInfo: info)
+                let size = self.kind == .rerank ? "n_cls_out \(e.nClsOut)" : "n_embd \(e.nEmbd)"
+                let summary = "\(e.description), \(size), n_ctx \(e.nCtx), n_ubatch \(e.nUbatch), "
+                    + "flash attn \(e.flashAttn), footprint +\(gib(UInt64(max(0, delta))))"
+                self.setState(.ready(summary), nEmbd: e.nEmbd, nCtx: e.nCtx, loadInfo: info,
+                              loaded: (fileBytes, delta))
             } catch {
                 monitor.record("load failed \(name)")
                 info["error"] = "\(error)"
+                info["llama_log"] = LlamaLog.memoryLines()
                 self.setState(.failed("\(error)"), nEmbd: 0, nCtx: 0, loadInfo: info)
             }
             completion(self.state)
@@ -241,6 +318,11 @@ final class EmbeddingEngine: @unchecked Sendable {
         let tokenCounts: [Int]
     }
 
+    struct RerankOutput {
+        let scores: [Float] // one per document, in input order
+        let tokenCounts: [Int]
+    }
+
     /// Tokenises and embeds on the inference queue; completion runs on that queue.
     func embed(_ prompts: [Prompt], completion: @escaping (Result<Output, Error>) -> Void) {
         queue.async {
@@ -256,37 +338,62 @@ final class EmbeddingEngine: @unchecked Sendable {
                 }
             }
             do {
-                let vecs: [[Float]]
-                do {
-                    vecs = try e.embed(tokenised)
-                } catch EmbedError.decodeFailed(let code) where e.backend == .metal {
-                    // iOS refused the command buffer: the app went to the background while this request ran
-                    // (GPU access ends before didEnterBackground is delivered). The Metal backend keeps the
-                    // error until its context is recreated, so recreate it either way and retry once; if the
-                    // app is in the background by now, applyBackend moves to the CPU instead.
-                    MemoryMonitor.shared.record("metal decode failed (\(code)), recreating the context and retrying")
-                    self.metalNeedsReset = true
-                    self.applyBackend()
-                    do {
-                        vecs = try e.embed(tokenised)
-                    } catch EmbedError.decodeFailed(let again) where e.backend == .metal {
-                        // Still refused before the notification arrived: finish this request on the CPU. The next
-                        // request (or the lifecycle notification) brings the engine to the wanted backend again.
-                        MemoryMonitor.shared.record("metal decode failed again (\(again)), finishing on the CPU")
-                        do {
-                            try e.switchBackend(to: .cpu)
-                        } catch {
-                            self.publishBackend(e.backend, error: e.backendError, switched: true)
-                            throw error
-                        }
-                        self.publishBackend(e.backend, error: e.backendError, switched: true)
-                        vecs = try e.embed(tokenised)
-                    }
-                }
+                let vecs = try self.withMetalRecovery(e) { try e.embed(tokenised) }
                 completion(.success(Output(embeddings: vecs, tokenCounts: tokenised.map(\.count))))
             } catch {
                 MemoryMonitor.shared.record("batch failed: \(error)")
                 completion(.failure(error))
+            }
+        }
+    }
+
+    /// Scores every (query, document) pair like llama-server --reranking (one prompt per document from the
+    /// GGUF's rerank template); completion runs on the inference queue.
+    func rerank(query: String, documents: [String], completion: @escaping (Result<RerankOutput, Error>) -> Void) {
+        queue.async {
+            guard let e = self.embedder, e.kind == .rerank, self.isReady else {
+                completion(.failure(EngineUnavailable()))
+                return
+            }
+            self.applyBackend()
+            let prompts = documents.map { e.rerankPrompt(query: query, document: $0) }
+            do {
+                let scores = try self.withMetalRecovery(e) { try e.rank(prompts) }
+                completion(.success(RerankOutput(scores: scores, tokenCounts: prompts.map(\.count))))
+            } catch {
+                MemoryMonitor.shared.record("rerank batch failed: \(error)")
+                completion(.failure(error))
+            }
+        }
+    }
+
+    /// Runs `work`; if Metal refuses the command buffer, recreates the context and retries, finishing on the CPU
+    /// if Metal still fails. Only on `queue`.
+    private func withMetalRecovery<T>(_ e: LlamaEmbedder, _ work: () throws -> T) throws -> T {
+        do {
+            return try work()
+        } catch EmbedError.decodeFailed(let code) where e.backend == .metal {
+            // iOS refused the command buffer: the app went to the background while this request ran
+            // (GPU access ends before didEnterBackground is delivered). The Metal backend keeps the
+            // error until its context is recreated, so recreate it either way and retry once; if the
+            // app is in the background by now, applyBackend moves to the CPU instead.
+            MemoryMonitor.shared.record("\(kind.label): metal decode failed (\(code)), recreating the context and retrying")
+            metalNeedsReset = true
+            applyBackend()
+            do {
+                return try work()
+            } catch EmbedError.decodeFailed(let again) where e.backend == .metal {
+                // Still refused before the notification arrived: finish this request on the CPU. The next
+                // request (or the lifecycle notification) brings the engine to the wanted backend again.
+                MemoryMonitor.shared.record("\(kind.label): metal decode failed again (\(again)), finishing on the CPU")
+                do {
+                    try e.switchBackend(to: .cpu)
+                } catch {
+                    publishBackend(e.backend, error: e.backendError, switched: true)
+                    throw error
+                }
+                publishBackend(e.backend, error: e.backendError, switched: true)
+                return try work()
             }
         }
     }

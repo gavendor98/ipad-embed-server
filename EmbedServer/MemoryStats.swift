@@ -149,9 +149,12 @@ enum MemoryReport {
         return out
     }
 
-    static func full(engine: EmbeddingEngine) -> [String: Any] {
+    /// "model", "model_state", "backend" and "backend_info" stay the embedder's (v0.2 shape); "reranker" holds the
+    /// same four for the reranker, and "models" the per-slot summary (file size, footprint delta, backend).
+    static func full(engine: EmbeddingEngine, reranker: EmbeddingEngine) -> [String: Any] {
         let monitor = MemoryMonitor.shared
         let s = monitor.sample()
+        let e = engine.loadedBytes, r = reranker.loadedBytes
         var out: [String: Any] = [
             "now": s.json,
             "phys_footprint_peak_since_launch_bytes": monitor.peakBytes(s),
@@ -162,6 +165,18 @@ enum MemoryReport {
             "model_state": engine.state.text,
             "backend": engine.backend,
             "backend_info": engine.backendInfo,
+            "reranker": [
+                "model": reranker.loadInfo,
+                "model_state": reranker.state.text,
+                "backend": reranker.backend,
+                "backend_info": reranker.backendInfo,
+            ] as [String: Any],
+            "models": [
+                "embedder": engine.summary,
+                "reranker": reranker.summary,
+                "total_file_bytes": e.file + r.file,
+                "total_footprint_delta_bytes": e.footprintDelta + r.footprintDelta,
+            ] as [String: Any],
             "events": monitor.recentEvents().map { e -> [String: Any] in
                 var d = e.snapshot.json
                 d["event"] = e.label

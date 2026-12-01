@@ -2,15 +2,33 @@ import Foundation
 import SwiftUI
 import UIKit
 
+/// What the screen shows and edits for one model slot (embedder or reranker).
+struct SlotStatus {
+    var urlText: String
+    var nCtxText: String
+    var nUbatchText: String
+    var status = "-"
+    var downloadProgress: Double?
+    var modelName = "-"
+    var modelInfo = ""
+    var selected: String?
+    var backendLine = "none"
+    var requests = 0
+    var lastLatencyMs: Double?
+}
+
 @MainActor
 final class AppState: ObservableObject {
     static let defaultModelURL = "https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF/resolve/main/Qwen3-Embedding-4B-Q8_0.gguf"
+    /// Qwen3-Reranker-4B Q8_0 converted with llama.cpp's reranker support (qwen3.pooling_type = 4, cls.output
+    /// yes/no rows, tokenizer.chat_template.rerank). Qwen publishes no reranker GGUF, and older conversions
+    /// (e.g. mradermacher) lack the rank head.
+    static let defaultRerankerURL = "https://huggingface.co/gorse-io/Qwen3-Reranker-4B-GGUF/resolve/main/Qwen3-Reranker-4B-Q8_0.gguf"
     static let defaultPort: UInt16 = 5006
 
-    @Published var modelURLText: String
+    @Published var embed: SlotStatus
+    @Published var rerank: SlotStatus
     @Published var portText: String
-    @Published var nCtxText: String
-    @Published var nUbatchText: String
     @Published var keepAliveInBackground: Bool {
         didSet {
             defaults.set(keepAliveInBackground, forKey: "keepAliveInBackground")
@@ -26,62 +44,88 @@ final class AppState: ObservableObject {
     @Published var screenOffTimeout: Int {
         didSet { defaults.set(screenOffTimeout, forKey: "screenOffTimeout") }
     }
-    @Published private(set) var status = "starting"
     @Published private(set) var listenerStatus = "stopped"
-    @Published private(set) var downloadProgress: Double?
-    @Published private(set) var modelName = "-"
-    @Published private(set) var modelInfo = ""
-    @Published private(set) var requestsServed = 0
-    @Published private(set) var lastLatencyMs: Double?
     @Published private(set) var ipAddress = "-"
     @Published private(set) var port: UInt16
     @Published private(set) var localModels: [LocalModel] = []
-    @Published private(set) var selectedModel: String?
     @Published private(set) var memoryLine = "-"
     @Published private(set) var keepAliveStatus = "off"
-    @Published private(set) var backendLine = "none"
     let entitlementLine = EntitlementReport.current.summaryLine
 
-    let engine = EmbeddingEngine()
+    let engine: EmbeddingEngine
+    let reranker: EmbeddingEngine
     private let router: APIRouter
-    private let downloader = ModelDownloader()
     private let keepAlive = BackgroundKeepAlive()
     private var server: HTTPServer?
-    private var downloadingURL: String?
-    private var loadGeneration = 0
-    private var config: LlamaEmbedder.Config
     private var started = false
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var switchTask: UIBackgroundTaskIdentifier = .invalid
+    private var pendingSwitches = 0
+
+    /// Per-slot plumbing: each slot downloads and loads independently.
+    private final class Slot {
+        let engine: EmbeddingEngine
+        let downloader = ModelDownloader()
+        var downloadingURL: String?
+        var loadGeneration = 0
+        var config: LlamaEmbedder.Config
+        init(engine: EmbeddingEngine, config: LlamaEmbedder.Config) {
+            self.engine = engine
+            self.config = config
+        }
+    }
+    private let embedSlot: Slot
+    private let rerankSlot: Slot
 
     private let defaults = UserDefaults.standard
 
+    /// UserDefaults key of a per-slot setting: the v0.2 keys for the embedder, "reranker.<key>" for the reranker.
+    private static func key(_ base: String, _ kind: ModelKind) -> String {
+        kind == .embedding ? base : "reranker.\(base)"
+    }
+
+    private static func savedConfig(_ defaults: UserDefaults, _ kind: ModelKind) -> LlamaEmbedder.Config {
+        var config = LlamaEmbedder.Config.defaults(for: kind)
+        let savedCtx = defaults.integer(forKey: key("nCtx", kind))
+        if LlamaEmbedder.Config.ctxRange.contains(UInt32(clamping: savedCtx)) { config.nCtx = UInt32(savedCtx) }
+        let savedUbatch = defaults.integer(forKey: key("nUbatch", kind))
+        if LlamaEmbedder.Config.ubatchRange.contains(UInt32(clamping: savedUbatch)) { config.nUbatch = UInt32(savedUbatch) }
+        return config
+    }
+
     init() {
-        let url = defaults.string(forKey: "modelURL") ?? AppState.defaultModelURL
         let savedPort = defaults.integer(forKey: "port")
         let port = (1...65535).contains(savedPort) ? UInt16(savedPort) : AppState.defaultPort
-        var config = LlamaEmbedder.Config()
-        let savedCtx = defaults.integer(forKey: "nCtx")
-        if LlamaEmbedder.Config.ctxRange.contains(UInt32(clamping: savedCtx)) { config.nCtx = UInt32(savedCtx) }
-        let savedUbatch = defaults.integer(forKey: "nUbatch")
-        if LlamaEmbedder.Config.ubatchRange.contains(UInt32(clamping: savedUbatch)) { config.nUbatch = UInt32(savedUbatch) }
-        self.config = config
-        modelURLText = url
+        let embedConfig = AppState.savedConfig(defaults, .embedding)
+        let rerankConfig = AppState.savedConfig(defaults, .rerank)
+        let engine = EmbeddingEngine(kind: .embedding)
+        let reranker = EmbeddingEngine(kind: .rerank)
+        engine.peer = reranker // the memory check before each load covers both models
+        reranker.peer = engine
+        self.engine = engine
+        self.reranker = reranker
+        embedSlot = Slot(engine: engine, config: embedConfig)
+        rerankSlot = Slot(engine: reranker, config: rerankConfig)
+        embed =SlotStatus(urlText: defaults.string(forKey: "modelURL") ?? AppState.defaultModelURL,
+                           nCtxText: String(embedConfig.nCtx), nUbatchText: String(embedConfig.nUbatch),
+                           status: "starting", selected: defaults.string(forKey: "selectedModel"))
+        rerank = SlotStatus(urlText: defaults.string(forKey: AppState.key("modelURL", .rerank)) ?? AppState.defaultRerankerURL,
+                            nCtxText: String(rerankConfig.nCtx), nUbatchText: String(rerankConfig.nUbatch),
+                            status: "not loaded", selected: defaults.string(forKey: AppState.key("selectedModel", .rerank)))
         portText = String(port)
-        nCtxText = String(config.nCtx)
-        nUbatchText = String(config.nUbatch)
         keepAliveInBackground = defaults.bool(forKey: "keepAliveInBackground")
         skipMemoryCheck = defaults.bool(forKey: "skipMemoryCheck")
         screenOffEnabled = defaults.object(forKey: "screenOffEnabled") as? Bool ?? true
         let savedTimeout = defaults.integer(forKey: "screenOffTimeout")
         screenOffTimeout = [10, 20, 60].contains(savedTimeout) ? savedTimeout : 20
-        selectedModel = defaults.string(forKey: "selectedModel")
         self.port = port
-        router = APIRouter(engine: engine)
-        router.onServed = { [weak self] ms in
+        router = APIRouter(engine: engine, reranker: reranker)
+        router.onServed = { [weak self] kind, ms in
             Task { @MainActor in
-                self?.requestsServed += 1
-                self?.lastLatencyMs = ms
+                self?.update(kind) {
+                    $0.requests += 1
+                    $0.lastLatencyMs = ms
+                }
                 self?.refreshBackend()
             }
         }
@@ -128,17 +172,23 @@ final class AppState: ObservableObject {
     /// Tells the engine which backend to use. The background switch (loading the CPU model, creating its
     /// context) runs inside a background task so iOS does not suspend the app halfway through when
     /// keep-alive is off.
+    /// Both slots switch, each on its own queue; the background task ends when both are done.
     private func switchBackend(background: Bool) {
         if background && switchTask == .invalid {
             switchTask = UIApplication.shared.beginBackgroundTask(withName: "backend switch") { [weak self] in
                 self?.endSwitchTask()
             }
         }
-        engine.setBackground(background) { [weak self] _ in
-            Task { @MainActor in
-                self?.refreshBackend()
-                self?.refreshMemory()
-                self?.endSwitchTask()
+        pendingSwitches += 2
+        for e in [engine, reranker] {
+            e.setBackground(background) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.refreshBackend()
+                    self.refreshMemory()
+                    self.pendingSwitches = max(0, self.pendingSwitches - 1)
+                    if self.pendingSwitches == 0 { self.endSwitchTask() }
+                }
             }
         }
     }
@@ -149,16 +199,31 @@ final class AppState: ObservableObject {
         switchTask = .invalid
     }
 
+    func slot(_ kind: ModelKind) -> SlotStatus {
+        kind == .embedding ? embed : rerank
+    }
+
+    func update(_ kind: ModelKind, _ change: (inout SlotStatus) -> Void) {
+        if kind == .embedding { change(&embed) } else { change(&rerank) }
+    }
+
+    private func runtime(_ kind: ModelKind) -> Slot {
+        kind == .embedding ? embedSlot : rerankSlot
+    }
+
     func refreshBackend() {
-        let info = engine.backendInfo
-        var line: String
-        switch engine.backend {
-        case "metal": line = "metal (GPU)"
-        case "cpu": line = "cpu, \(info["cpu_threads"] ?? "?") threads (background: Metal not allowed, slower)"
-        default: line = "none"
+        for kind in [ModelKind.embedding, .rerank] {
+            let e = runtime(kind).engine
+            let info = e.backendInfo
+            var line: String
+            switch e.backend {
+            case "metal": line = "metal (GPU)"
+            case "cpu": line = "cpu, \(info["cpu_threads"] ?? "?") threads (background: Metal not allowed, slower)"
+            default: line = "none"
+            }
+            if let err = info["error"] as? String { line += " · \(err)" }
+            update(kind) { $0.backendLine = line }
         }
-        if let err = info["error"] as? String { line += " · \(err)" }
-        backendLine = line
     }
 
     func refreshMemory() {
@@ -176,22 +241,33 @@ final class AppState: ObservableObject {
         if keepAliveInBackground { keepAlive.start() } else { keepAlive.stop() }
     }
 
-    /// First launch: load the selected Documents model, or download the URL. If the previous launch died
-    /// while loading (most likely killed for exceeding the memory limit), do not retry automatically.
+    /// First launch: load each slot's selected Documents model; the embedder downloads its URL if none is
+    /// selected, the reranker stays empty until one is downloaded or picked in Settings. If the previous launch
+    /// died while loading a slot (most likely killed for exceeding the memory limit), that slot is not retried
+    /// automatically. Both loads may start at once: EmbeddingEngine runs them one after the other so the second
+    /// memory check sees the first model.
     private func initialLoad() {
-        if let pending = defaults.string(forKey: "pendingLoad") {
-            defaults.removeObject(forKey: "pendingLoad")
-            MemoryMonitor.shared.record("previous load of \(pending) did not finish")
-            status = "the previous load of \(pending) did not finish (the app was probably killed for exceeding "
-                + "its memory limit). Pick a model in Settings to retry."
-            engine.markFailed("previous load of \(pending) did not finish")
-            modelName = pending
-            return
-        }
-        if let name = selectedModel, localModels.contains(where: { $0.name == name }) {
-            loadFile(named: name)
-        } else {
-            download(urlString: modelURLText)
+        for kind in [ModelKind.embedding, .rerank] {
+            let rt = runtime(kind)
+            let pendingKey = AppState.key("pendingLoad", kind)
+            if let pending = defaults.string(forKey: pendingKey) {
+                defaults.removeObject(forKey: pendingKey)
+                MemoryMonitor.shared.record("previous \(kind.label) load of \(pending) did not finish")
+                update(kind) {
+                    $0.status = "the previous load of \(pending) did not finish (the app was probably killed for "
+                        + "exceeding its memory limit). Pick a model in Settings to retry."
+                    $0.modelName = pending
+                }
+                rt.engine.markFailed("previous load of \(pending) did not finish")
+                continue
+            }
+            if let name = slot(kind).selected, localModels.contains(where: { $0.name == name }) {
+                loadFile(named: name, kind)
+            } else if kind == .embedding {
+                download(urlString: embed.urlText, .embedding)
+            } else {
+                update(.rerank) { $0.status = "not loaded (Settings -> Reranker -> Download & load)" }
+            }
         }
     }
 
@@ -201,7 +277,7 @@ final class AppState: ObservableObject {
 
     // MARK: settings
 
-    /// Applies port, n_ctx and n_ubatch. A changed n_ctx/n_ubatch reloads the selected model.
+    /// Applies the port. A slot's changed n_ctx/n_ubatch reloads that slot's selected model.
     func apply() {
         if let p = UInt16(portText.trimmingCharacters(in: .whitespaces)), p > 0 {
             if p != port {
@@ -212,50 +288,81 @@ final class AppState: ObservableObject {
         } else {
             portText = String(port)
         }
-        var next = config
-        if let c = UInt32(nCtxText.trimmingCharacters(in: .whitespaces)), LlamaEmbedder.Config.ctxRange.contains(c) {
-            next.nCtx = c
-        }
-        if let u = UInt32(nUbatchText.trimmingCharacters(in: .whitespaces)), LlamaEmbedder.Config.ubatchRange.contains(u) {
-            next.nUbatch = u
-        }
-        nCtxText = String(next.nCtx)
-        nUbatchText = String(next.nUbatch)
-        if next != config {
-            config = next
-            defaults.set(Int(next.nCtx), forKey: "nCtx")
-            defaults.set(Int(next.nUbatch), forKey: "nUbatch")
-            if let name = selectedModel, localModels.contains(where: { $0.name == name }) {
-                loadFile(named: name)
+        for kind in [ModelKind.embedding, .rerank] {
+            let rt = runtime(kind)
+            let s = slot(kind)
+            var next = rt.config
+            if let c = UInt32(s.nCtxText.trimmingCharacters(in: .whitespaces)), LlamaEmbedder.Config.ctxRange.contains(c) {
+                next.nCtx = c
+            }
+            if let u = UInt32(s.nUbatchText.trimmingCharacters(in: .whitespaces)),
+               LlamaEmbedder.Config.ubatchRange.contains(u) {
+                next.nUbatch = u
+            }
+            update(kind) {
+                $0.nCtxText = String(next.nCtx)
+                $0.nUbatchText = String(next.nUbatch)
+            }
+            guard next != rt.config else { continue }
+            rt.config = next
+            defaults.set(Int(next.nCtx), forKey: AppState.key("nCtx", kind))
+            defaults.set(Int(next.nUbatch), forKey: AppState.key("nUbatch", kind))
+            if let name = s.selected, localModels.contains(where: { $0.name == name }) {
+                loadFile(named: name, kind)
             }
         }
     }
 
-    /// Downloads the URL into Documents (unless that file already exists) and loads it.
-    func downloadURL() {
-        let trimmed = modelURLText.trimmingCharacters(in: .whitespacesAndNewlines)
-        modelURLText = trimmed
-        download(urlString: trimmed)
+    /// Downloads the slot's URL into Documents (unless that file already exists) and loads it.
+    func downloadURL(_ kind: ModelKind) {
+        let trimmed = slot(kind).urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        update(kind) { $0.urlText = trimmed }
+        download(urlString: trimmed, kind)
     }
 
-    func redownload() {
-        guard let remote = URL(string: modelURLText.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+    func redownload(_ kind: ModelKind) {
+        guard let remote = URL(string: slot(kind).urlText.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
         let local = ModelDownloader.localURL(for: remote)
-        if selectedModel == local.lastPathComponent {
-            engine.markLoading("re-downloading") // the old mapping is released before the file is replaced
+        for k in [ModelKind.embedding, .rerank] where slot(k).selected == local.lastPathComponent {
+            runtime(k).engine.markLoading("re-downloading") // the old mapping is released before the file is replaced
         }
         try? FileManager.default.removeItem(at: local)
         refreshModels()
-        download(urlString: remote.absoluteString)
+        download(urlString: remote.absoluteString, kind)
     }
 
-    /// Picker selection: load a GGUF that is already in Documents.
-    func select(_ name: String) {
+    /// Picker selection: load a GGUF that is already in Documents into the slot.
+    func select(_ name: String, _ kind: ModelKind) {
         guard !name.isEmpty, localModels.contains(where: { $0.name == name }) else { return }
-        downloader.cancel()
-        downloadingURL = nil
-        downloadProgress = nil
-        loadFile(named: name)
+        let rt = runtime(kind)
+        rt.downloader.cancel()
+        rt.downloadingURL = nil
+        update(kind) { $0.downloadProgress = nil }
+        loadFile(named: name, kind)
+    }
+
+    /// Frees the slot's model (its memory is then available to the other slot) and forgets the selection, so
+    /// the next launch does not load it either.
+    func unload(_ kind: ModelKind) {
+        let rt = runtime(kind)
+        rt.downloader.cancel()
+        rt.downloadingURL = nil
+        rt.loadGeneration += 1
+        defaults.removeObject(forKey: AppState.key("selectedModel", kind))
+        update(kind) {
+            $0.downloadProgress = nil
+            $0.selected = nil
+            $0.status = "unloading"
+            $0.modelName = "-"
+            $0.modelInfo = ""
+        }
+        rt.engine.unload { [weak self] in
+            Task { @MainActor in
+                self?.update(kind) { $0.status = "not loaded" }
+                self?.refreshBackend()
+                self?.refreshMemory()
+            }
+        }
     }
 
     // MARK: server
@@ -272,66 +379,75 @@ final class AppState: ObservableObject {
 
     // MARK: model
 
-    private func download(urlString: String) {
+    private func download(urlString: String, _ kind: ModelKind) {
+        let rt = runtime(kind)
         guard let remote = URL(string: urlString), let scheme = remote.scheme?.lowercased(),
               scheme == "https" || scheme == "http" else {
-            status = "invalid model URL"
-            engine.markFailed("invalid model URL")
+            update(kind) { $0.status = "invalid model URL" }
+            if !rt.engine.isReady { rt.engine.markFailed("invalid model URL") }
             return
         }
-        defaults.set(urlString, forKey: "modelURL")
+        defaults.set(urlString, forKey: AppState.key("modelURL", kind))
         let local = ModelDownloader.localURL(for: remote)
         if FileManager.default.fileExists(atPath: local.path) {
-            downloader.cancel()
-            downloadingURL = nil
-            downloadProgress = nil
-            loadFile(named: local.lastPathComponent)
+            rt.downloader.cancel()
+            rt.downloadingURL = nil
+            update(kind) { $0.downloadProgress = nil }
+            loadFile(named: local.lastPathComponent, kind)
             return
         }
-        downloadingURL = urlString
-        status = "downloading \(local.lastPathComponent)"
-        if !engine.isReady { engine.markLoading("downloading") } // keep serving the current model meanwhile
-        downloadProgress = 0
-        downloader.download(remote, progress: { [weak self] p in
-            self?.downloadProgress = p
+        rt.downloadingURL = urlString
+        update(kind) {
+            $0.status = "downloading \(local.lastPathComponent)"
+            $0.downloadProgress = 0
+        }
+        if !rt.engine.isReady { rt.engine.markLoading("downloading") } // keep serving the current model meanwhile
+        rt.downloader.download(remote, progress: { [weak self] p in
+            self?.update(kind) { $0.downloadProgress = p }
         }, completion: { [weak self] result in
-            guard let self, self.downloadingURL == urlString else { return }
-            self.downloadingURL = nil
-            self.downloadProgress = nil
+            guard let self, rt.downloadingURL == urlString else { return }
+            rt.downloadingURL = nil
+            self.update(kind) { $0.downloadProgress = nil }
             switch result {
             case .success(let file):
                 self.refreshModels()
-                self.loadFile(named: file.lastPathComponent)
+                self.loadFile(named: file.lastPathComponent, kind)
             case .failure(let error):
-                self.status = "download failed: \(error.localizedDescription)"
-                if !self.engine.isReady { self.engine.markFailed("download failed") }
+                self.update(kind) { $0.status = "download failed: \(error.localizedDescription)" }
+                if !rt.engine.isReady { rt.engine.markFailed("download failed") }
             }
         })
     }
 
-    private func loadFile(named name: String) {
+    private func loadFile(named name: String, _ kind: ModelKind) {
+        let rt = runtime(kind)
         let file = ModelDownloader.modelsDirectory.appendingPathComponent(name)
-        loadGeneration += 1
-        let generation = loadGeneration
-        selectedModel = name
-        defaults.set(name, forKey: "selectedModel")
-        defaults.set(name, forKey: "pendingLoad") // cleared when the load returns; survives a jetsam kill
-        status = "loading \(name)"
-        modelName = name
-        modelInfo = ""
-        engine.load(url: file, config: config, skipMemoryCheck: skipMemoryCheck) { [weak self] state in
+        rt.loadGeneration += 1
+        let generation = rt.loadGeneration
+        let pendingKey = AppState.key("pendingLoad", kind)
+        defaults.set(name, forKey: AppState.key("selectedModel", kind))
+        defaults.set(name, forKey: pendingKey) // cleared when the load returns; survives a jetsam kill
+        update(kind) {
+            $0.selected = name
+            $0.status = "loading \(name)"
+            $0.modelName = name
+            $0.modelInfo = ""
+        }
+        rt.engine.load(url: file, config: rt.config, skipMemoryCheck: skipMemoryCheck) { [weak self] state in
             Task { @MainActor in
                 guard let self else { return }
-                self.defaults.removeObject(forKey: "pendingLoad")
+                self.defaults.removeObject(forKey: pendingKey)
                 self.refreshMemory()
                 self.refreshBackend()
-                guard generation == self.loadGeneration else { return }
+                guard generation == rt.loadGeneration else { return }
                 switch state {
                 case .ready(let info):
-                    self.status = "ready"
-                    self.modelInfo = info
+                    self.update(kind) {
+                        $0.status = "ready"
+                        $0.modelInfo = info
+                    }
                 case .failed(let why):
-                    self.status = "load failed: \(why)"
+                    self.update(kind) { $0.status = "load failed: \(why)" }
                 default:
                     break
                 }
