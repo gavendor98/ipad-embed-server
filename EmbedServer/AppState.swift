@@ -250,31 +250,38 @@ final class AppState: ObservableObject {
     /// First launch: load each slot's selected Documents model; the embedder downloads its URL if none is
     /// selected, the reranker stays empty until one is downloaded or picked in Settings. If the previous launch
     /// died while loading a slot (most likely killed for exceeding the memory limit), that slot is not retried
-    /// automatically. Both loads may start at once: EmbeddingEngine runs them one after the other so the second
-    /// memory check sees the first model.
+    /// automatically. The reranker starts only after the embedder's load returns, so the embedder (the slot
+    /// v0.2 clients need) gets its memory check first and is never the one refused for lack of memory.
     private func initialLoad() {
-        for kind in [ModelKind.embedding, .rerank] {
-            let rt = runtime(kind)
-            let pendingKey = AppState.key("pendingLoad", kind)
-            if let pending = defaults.string(forKey: pendingKey) {
-                defaults.removeObject(forKey: pendingKey)
-                MemoryMonitor.shared.record("previous \(kind.label) load of \(pending) did not finish")
-                update(kind) {
-                    $0.status = "the previous load of \(pending) did not finish (the app was probably killed for "
-                        + "exceeding its memory limit). Pick a model in Settings to retry."
-                    $0.modelName = pending
-                }
-                rt.engine.markFailed("previous load of \(pending) did not finish")
-                continue
+        loadAtLaunch(.embedding) { [weak self] in self?.loadAtLaunch(.rerank) }
+    }
+
+    /// One slot of initialLoad. `then` runs once this slot's load from a file returns, or at once if the slot
+    /// is not loaded from a file (failed earlier, downloading, or nothing selected).
+    private func loadAtLaunch(_ kind: ModelKind, then: (() -> Void)? = nil) {
+        let rt = runtime(kind)
+        let pendingKey = AppState.key("pendingLoad", kind)
+        if let pending = defaults.string(forKey: pendingKey) {
+            defaults.removeObject(forKey: pendingKey)
+            MemoryMonitor.shared.record("previous \(kind.label) load of \(pending) did not finish")
+            update(kind) {
+                $0.status = "the previous load of \(pending) did not finish (the app was probably killed for "
+                    + "exceeding its memory limit). Pick a model in Settings to retry."
+                $0.modelName = pending
             }
-            if let name = slot(kind).selected, localModels.contains(where: { $0.name == name }) {
-                loadFile(named: name, kind)
-            } else if kind == .embedding {
-                download(urlString: embed.urlText, .embedding)
-            } else {
-                update(.rerank) { $0.status = "not loaded (Settings -> Reranker -> Download & load)" }
-            }
+            rt.engine.markFailed("previous load of \(pending) did not finish")
+            then?()
+            return
         }
+        if let name = slot(kind).selected, localModels.contains(where: { $0.name == name }) {
+            loadFile(named: name, kind, then: then)
+            return
+        } else if kind == .embedding {
+            download(urlString: embed.urlText, .embedding)
+        } else {
+            update(.rerank) { $0.status = "not loaded (Settings -> Reranker -> Download & load)" }
+        }
+        then?()
     }
 
     func refreshIP() {
@@ -355,6 +362,7 @@ final class AppState: ObservableObject {
         rt.downloadingURL = nil
         rt.loadGeneration += 1
         defaults.removeObject(forKey: AppState.key("selectedModel", kind))
+        defaults.removeObject(forKey: AppState.key("pendingLoad", kind)) // a superseded load no longer clears it
         update(kind) {
             $0.downloadProgress = nil
             $0.selected = nil
@@ -415,17 +423,28 @@ final class AppState: ObservableObject {
             rt.downloadingURL = nil
             self.update(kind) { $0.downloadProgress = nil }
             switch result {
+            // A re-download marked every slot using this file as loading: reload or fail those too.
+            let others = [ModelKind.embedding, .rerank].filter {
+                $0 != kind && self.slot($0).selected == local.lastPathComponent
+            }
+            switch result {
             case .success(let file):
                 self.refreshModels()
                 self.loadFile(named: file.lastPathComponent, kind)
+                for k in others { self.loadFile(named: file.lastPathComponent, k) }
             case .failure(let error):
                 self.update(kind) { $0.status = "download failed: \(error.localizedDescription)" }
                 if !rt.engine.isReady { rt.engine.markFailed("download failed") }
+                for k in others where !self.runtime(k).engine.isReady {
+                    self.update(k) { $0.status = "re-download failed: \(error.localizedDescription)" }
+                    self.runtime(k).engine.markFailed("download failed")
+                }
             }
         })
     }
 
-    private func loadFile(named name: String, _ kind: ModelKind) {
+    /// `then` runs once this load returns (also when a newer load superseded it).
+    private func loadFile(named name: String, _ kind: ModelKind, then: (() -> Void)? = nil) {
         let rt = runtime(kind)
         let file = ModelDownloader.modelsDirectory.appendingPathComponent(name)
         rt.loadGeneration += 1
@@ -442,10 +461,12 @@ final class AppState: ObservableObject {
         rt.engine.load(url: file, config: rt.config, skipMemoryCheck: skipMemoryCheck) { [weak self] state in
             Task { @MainActor in
                 guard let self else { return }
-                self.defaults.removeObject(forKey: pendingKey)
                 self.refreshMemory()
                 self.refreshBackend()
+                then?()
+                // A newer load (or unload) owns pendingLoad now: clearing it here would hide that load's crash.
                 guard generation == rt.loadGeneration else { return }
+                self.defaults.removeObject(forKey: pendingKey)
                 switch state {
                 case .ready(let info):
                     self.update(kind) {

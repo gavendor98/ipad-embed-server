@@ -57,9 +57,9 @@ final class APIRouter: @unchecked Sendable {
     }
 
     /// llama-server shape (`{"status":"ok"}` / 503 error) plus "memory" and "models" (embedder and reranker:
-    /// model, state, backend, file size, footprint). 200 as soon as either model is ready, so a client that
-    /// only reranks is not held back by the embedder (check models.<slot>.ready per role). "model_state" and
-    /// "backend" stay the embedder's, as in v0.2.
+    /// model, state, backend, file size, footprint). "status" is the embedder's, as in v0.2 (embedding clients
+    /// poll it before sending requests); the reranker's readiness is models.reranker.ready. "model_state" and
+    /// "backend" stay the embedder's too.
     private func health() -> HTTPResponse {
         var body: [String: Any] = [
             "memory": MemoryReport.summary(),
@@ -67,7 +67,7 @@ final class APIRouter: @unchecked Sendable {
             "model_state": engine.state.text,
             "backend": engine.backend,
         ]
-        if engine.isReady || reranker.isReady {
+        if engine.isReady {
             body["status"] = "ok"
             return .jsonObject(200, body)
         }

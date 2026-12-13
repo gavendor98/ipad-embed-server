@@ -47,6 +47,10 @@ final class EmbeddingEngine: @unchecked Sendable {
     private var _backendSwitches = 0
     private var embedder: LlamaEmbedder? // only touched on `queue`
     private var metalNeedsReset = false // only touched on `queue`
+    /// The GPU working set was full after the last switch to Metal, so this slot stays on the CPU until the next
+    /// foreground transition or load re-checks it (otherwise every request would switch back and forth).
+    /// Only touched on `queue`.
+    private var metalBlocked = false
 
     init(kind: ModelKind) {
         self.kind = kind
@@ -100,6 +104,7 @@ final class EmbeddingEngine: @unchecked Sendable {
         _wantCPU = background
         lock.unlock()
         queue.async {
+            if !background { self.metalBlocked = false } // the other slot may have freed GPU memory: re-check
             self.applyBackend()
             completion(self.backend)
         }
@@ -112,8 +117,9 @@ final class EmbeddingEngine: @unchecked Sendable {
             return
         }
         lock.lock()
-        let target: LlamaEmbedder.Backend = _wantCPU ? .cpu : .metal
+        var target: LlamaEmbedder.Backend = _wantCPU ? .cpu : .metal
         lock.unlock()
+        if target == .metal && metalBlocked && !metalNeedsReset { target = .cpu }
         guard e.backend != target || metalNeedsReset else { return }
         let from = e.backend
         do {
@@ -122,8 +128,28 @@ final class EmbeddingEngine: @unchecked Sendable {
             MemoryMonitor.shared.record("backend switch to \(target.rawValue) failed: \(error)")
         }
         metalNeedsReset = false
+        var backendErr = e.backendError
+        if e.backend == .metal, let dev = MemoryReport.metalDevice {
+            // The working-set check at load cannot see buffers allocated later (a load in the background, the
+            // other slot's context recreated on Metal): past it the next command buffer fails with zeroed outputs.
+            let allocated = UInt64(max(0, dev.currentAllocatedSize))
+            let limit = dev.recommendedMaxWorkingSetSize
+            if allocated > limit {
+                MemoryMonitor.shared.record("\(kind.label): GPU working set full (\(gib(allocated)) of \(gib(limit))), "
+                    + "staying on the CPU")
+                metalBlocked = true
+                do {
+                    try e.switchBackend(to: .cpu)
+                } catch {
+                    MemoryMonitor.shared.record("backend switch to cpu failed: \(error)")
+                }
+                backendErr = e.backend == .cpu
+                    ? "GPU working set full (\(gib(allocated)) allocated of \(gib(limit))): staying on CPU"
+                    : e.backendError
+            }
+        }
         MemoryMonitor.shared.record("backend \(from.rawValue) -> \(e.backend.rawValue) (\(target.rawValue) requested)")
-        publishBackend(e.backend, error: e.backendError, switched: true)
+        publishBackend(e.backend, error: backendErr, switched: true)
     }
 
     private func publishBackend(_ b: LlamaEmbedder.Backend, error: String?, switched: Bool) {
@@ -186,6 +212,7 @@ final class EmbeddingEngine: @unchecked Sendable {
         queue.async {
             self.embedder = nil
             self.metalNeedsReset = false
+            self.metalBlocked = false
             self.publishBackend(.none, error: nil, switched: false)
             MemoryMonitor.shared.record("unloaded \(self.kind.label)")
             self.setState(.empty, name: "", nEmbd: 0, nCtx: 0, loadInfo: [:], loaded: (0, 0))
@@ -214,6 +241,7 @@ final class EmbeddingEngine: @unchecked Sendable {
             defer { EmbeddingEngine.loadLock.unlock() }
             self.embedder = nil // free the old model before allocating the new one
             self.metalNeedsReset = false
+            self.metalBlocked = false
             self.publishBackend(.none, error: nil, switched: false)
             self.setState(.loading(name), loaded: (0, 0))
             let monitor = MemoryMonitor.shared
@@ -282,7 +310,14 @@ final class EmbeddingEngine: @unchecked Sendable {
                 info["external_after_bytes"] = after.externalBytes
                 info["available_after_bytes"] = after.availableBytes
                 info["llama_log"] = LlamaLog.memoryLines()
-                if let dev = MemoryReport.metalDevice {
+                self.lock.lock()
+                let inBackground = self._wantCPU
+                self.lock.unlock()
+                if inBackground {
+                    // Loaded in the background: applyBackend moves it to the CPU below, and the working set is
+                    // checked when it switches to Metal in the foreground.
+                    info["memory_check"] = "\(info["memory_check"] as? String ?? "passed"); GPU check deferred (background)"
+                } else if let dev = MemoryReport.metalDevice {
                     // Both slots' Metal buffers (no-copy weights, KV, compute) count here. Past the working set,
                     // ggml-metal's command buffers fail; the first failure still returns success with zeroed
                     // outputs (the error only surfaces on the next decode), so refuse instead of serving garbage.
@@ -357,8 +392,10 @@ final class EmbeddingEngine: @unchecked Sendable {
         }
         let failure: String
         do {
-            let scores = try withMetalRecovery(e) { try e.rank(prompts) }
-            info["self_test_scores"] = scores.map { Double($0) }
+            let scores = try withMetalRecovery(e, isGarbage: EmbeddingEngine.garbageScores(prompts)) {
+                try e.rank(prompts)
+            }
+            info["self_test_scores"] = scores.map { $0.isFinite ? Double($0) as Any : NSNull() as Any } // JSON has no NaN
             guard let why = EmbeddingEngine.selfTestFailure(scores) else {
                 info["self_test"] = "passed"
                 return nil
@@ -411,7 +448,12 @@ final class EmbeddingEngine: @unchecked Sendable {
                 }
             }
             do {
-                let vecs = try self.withMetalRecovery(e) { try e.embed(tokenised) }
+                let vecs = try self.withMetalRecovery(e, isGarbage: EmbeddingEngine.garbageVectors) {
+                    try e.embed(tokenised)
+                }
+                if vecs.contains(where: { !$0.allSatisfy(\.isFinite) }) {
+                    throw EmbedError.decodeFailed(EmbeddingEngine.garbageCode) // JSON cannot encode NaN
+                }
                 completion(.success(Output(embeddings: vecs, tokenCounts: tokenised.map(\.count))))
             } catch {
                 MemoryMonitor.shared.record("batch failed: \(error)")
@@ -431,7 +473,12 @@ final class EmbeddingEngine: @unchecked Sendable {
             self.applyBackend()
             let prompts = documents.map { e.rerankPrompt(query: query, document: $0) }
             do {
-                let scores = try self.withMetalRecovery(e) { try e.rank(prompts) }
+                let scores = try self.withMetalRecovery(e, isGarbage: EmbeddingEngine.garbageScores(prompts)) {
+                    try e.rank(prompts)
+                }
+                if !scores.allSatisfy(\.isFinite) {
+                    throw EmbedError.decodeFailed(EmbeddingEngine.garbageCode) // JSON cannot encode NaN
+                }
                 completion(.success(RerankOutput(scores: scores, tokenCounts: prompts.map(\.count))))
             } catch {
                 MemoryMonitor.shared.record("rerank batch failed: \(error)")
@@ -440,9 +487,34 @@ final class EmbeddingEngine: @unchecked Sendable {
         }
     }
 
-    /// Runs `work`; if Metal refuses the command buffer, recreates the context and retries, finishing on the CPU
-    /// if Metal still fails. Only on `queue`.
-    private func withMetalRecovery<T>(_ e: LlamaEmbedder, _ work: () throws -> T) throws -> T {
+    /// decodeFailed code used when a decode "succeeded" with unusable output (zeroed or non-finite).
+    static let garbageCode: Int32 = -1000
+
+    /// Zeroed or non-finite vectors: what ggml-metal returns for the first refused command buffer.
+    static func garbageVectors(_ vecs: [[Float]]) -> Bool {
+        vecs.contains { v in v.allSatisfy { $0 == 0 } || !v.allSatisfy(\.isFinite) }
+    }
+
+    /// Non-finite scores, or every distinct prompt scored the same (zeroed outputs give 0.5 for every document).
+    static func garbageScores(_ prompts: [[llama_token]]) -> ([Float]) -> Bool {
+        let distinct = Set(prompts).count > 1
+        return { scores in
+            !scores.allSatisfy(\.isFinite) || (distinct && scores.count > 1 && Set(scores).count == 1)
+        }
+    }
+
+    /// Runs `work`; if Metal refuses the command buffer, or returns output `isGarbage` rejects (ggml-metal returns
+    /// zeroed outputs for the first refused buffer), recreates the context and retries, finishing on the CPU if
+    /// Metal still fails. Only on `queue`.
+    private func withMetalRecovery<T>(_ e: LlamaEmbedder, isGarbage: (T) -> Bool = { _ in false },
+                                      _ body: () throws -> T) throws -> T {
+        func work() throws -> T {
+            let result = try body()
+            if e.backend == .metal && isGarbage(result) {
+                throw EmbedError.decodeFailed(EmbeddingEngine.garbageCode)
+            }
+            return result
+        }
         do {
             return try work()
         } catch EmbedError.decodeFailed(let code) where e.backend == .metal {
