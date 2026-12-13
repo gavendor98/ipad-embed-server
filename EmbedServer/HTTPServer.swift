@@ -18,6 +18,11 @@ struct HTTPResponse {
     }
 
     static func jsonObject(_ status: Int, _ object: [String: Any]) -> HTTPResponse {
+        jsonValue(status, object)
+    }
+
+    /// Any JSON container (object or array, e.g. the TEI rerank response).
+    static func jsonValue(_ status: Int, _ object: Any) -> HTTPResponse {
         guard JSONSerialization.isValidJSONObject(object),
               let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
             return error(500, "could not encode JSON", type: "server_error")
@@ -40,6 +45,7 @@ struct HTTPResponse {
         case 413: return "Payload Too Large"
         case 431: return "Request Header Fields Too Large"
         case 500: return "Internal Server Error"
+        case 501: return "Not Implemented"
         case 503: return "Service Unavailable"
         default: return "Status"
         }

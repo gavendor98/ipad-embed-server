@@ -46,6 +46,7 @@ jobs:
             -destination 'generic/platform=iOS' -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build | tee build.log | grep -E '(error|warning: unable|BUILD (SUCCEEDED|FAILED))' || true
+          grep -q 'BUILD SUCCEEDED' build.log # a failed build can still leave a partial .app behind
           test -d build/Build/Products/Release-iphoneos/EmbedServer.app
 
       - name: Package IPAs
