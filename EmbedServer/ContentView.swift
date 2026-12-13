@@ -6,6 +6,18 @@ struct ContentView: View {
     @State private var showSettings = false
     @State private var dim = true
     @FocusState private var editing: Bool
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var asleep = false
+    @State private var lastTouch = Date()
+    @State private var shiftStep = 0
+    @State private var userBrightness: CGFloat?
+
+    private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    // Pixel-shift offsets in points, advanced every 60 s while the stats are visible.
+    private static let shifts: [CGSize] = [
+        CGSize(width: 0, height: 0), CGSize(width: 12, height: 6), CGSize(width: 0, height: 12),
+        CGSize(width: -12, height: 6), CGSize(width: -6, height: -6), CGSize(width: 6, height: -10),
+    ]
 
     private let ipTimer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
     private let memoryTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
@@ -13,6 +25,12 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
+            if asleep {
+                // Pure #000, no content: OLED pixels are off. Any tap wakes the stats.
+                Color.black.ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { wake() }
+            } else {
             VStack(alignment: .leading, spacing: 18) {
                 Text("\(state.ipAddress):\(String(state.port))")
                     .font(.system(size: 64, weight: .semibold, design: .monospaced))
@@ -49,9 +67,39 @@ struct ContentView: View {
                 .tint(Color(white: 0.35))
             }
             .padding(40)
+            .offset(Self.shifts[shiftStep % Self.shifts.count])
+            .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in lastTouch = Date() })
+            }
         }
-        .onAppear { applyBrightness() }
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .onAppear {
+            userBrightness = currentScreen?.brightness
+            applyBrightness()
+        }
         .onChange(of: dim) { _, _ in applyBrightness() }
+        .onChange(of: asleep) { _, _ in applyBrightness() }
+        .onChange(of: state.screenOffEnabled) { _, on in
+            if !on { wake() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                userBrightness = userBrightness ?? currentScreen?.brightness
+                wake()
+            } else {
+                // Restore the user's brightness when leaving the app.
+                if let b = userBrightness { currentScreen?.brightness = b }
+            }
+        }
+        .onReceive(tick) { _ in
+            guard !asleep else { return }
+            shiftStep = Int(Date().timeIntervalSince1970 / 60) % Self.shifts.count
+            if state.screenOffEnabled, !editing,
+               Date().timeIntervalSince(lastTouch) >= Double(state.screenOffTimeout) {
+                showSettings = false
+                asleep = true
+            }
+        }
         .onReceive(ipTimer) { _ in state.refreshIP() }
         .onReceive(memoryTimer) { _ in state.refreshMemory() }
     }
@@ -108,6 +156,14 @@ struct ContentView: View {
                 }
                 .buttonStyle(.bordered)
             }
+            Toggle("Screen off: pure black after no touch (OLED burn-in protection)", isOn: $state.screenOffEnabled)
+            Picker("Screen off after", selection: $state.screenOffTimeout) {
+                Text("10 s").tag(10)
+                Text("20 s").tag(20)
+                Text("60 s").tag(60)
+            }
+            .pickerStyle(.segmented)
+            .disabled(!state.screenOffEnabled)
             Toggle("Keep running in background (silent audio, uses more battery)", isOn: $state.keepAliveInBackground)
             Toggle("Skip memory check before loading (GGUF size vs available memory - 1 GiB)", isOn: $state.skipMemoryCheck)
         }
@@ -134,10 +190,19 @@ struct ContentView: View {
         .font(.system(size: 20, design: .monospaced))
     }
 
-    private func applyBrightness() {
-        let screen = UIApplication.shared.connectedScenes
+    private var currentScreen: UIScreen? {
+        UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .first?.screen
-        screen?.brightness = dim ? 0.05 : 0.5
+    }
+
+    private func wake() {
+        lastTouch = Date()
+        asleep = false
+        applyBrightness()
+    }
+
+    private func applyBrightness() {
+        currentScreen?.brightness = asleep ? 0 : (dim ? 0.05 : 0.5)
     }
 }

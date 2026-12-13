@@ -20,6 +20,12 @@ final class AppState: ObservableObject {
     @Published var skipMemoryCheck: Bool {
         didSet { defaults.set(skipMemoryCheck, forKey: "skipMemoryCheck") }
     }
+    @Published var screenOffEnabled: Bool {
+        didSet { defaults.set(screenOffEnabled, forKey: "screenOffEnabled") }
+    }
+    @Published var screenOffTimeout: Int {
+        didSet { defaults.set(screenOffTimeout, forKey: "screenOffTimeout") }
+    }
     @Published private(set) var status = "starting"
     @Published private(set) var listenerStatus = "stopped"
     @Published private(set) var downloadProgress: Double?
@@ -63,6 +69,9 @@ final class AppState: ObservableObject {
         nUbatchText = String(config.nUbatch)
         keepAliveInBackground = defaults.bool(forKey: "keepAliveInBackground")
         skipMemoryCheck = defaults.bool(forKey: "skipMemoryCheck")
+        screenOffEnabled = defaults.object(forKey: "screenOffEnabled") as? Bool ?? true
+        let savedTimeout = defaults.integer(forKey: "screenOffTimeout")
+        screenOffTimeout = [10, 20, 60].contains(savedTimeout) ? savedTimeout : 20
         selectedModel = defaults.string(forKey: "selectedModel")
         self.port = port
         router = APIRouter(engine: engine)
