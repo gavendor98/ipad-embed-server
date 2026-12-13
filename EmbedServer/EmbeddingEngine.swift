@@ -30,7 +30,73 @@ final class EmbeddingEngine: @unchecked Sendable {
     private var _nEmbd = 0
     private var _nCtx = 0
     private var _loadInfo: [String: Any] = [:]
+    private var _wantCPU = false // app is in the background: Metal command buffers would be refused
+    private var _backend = LlamaEmbedder.Backend.none
+    private var _backendError: String?
+    private var _backendSwitches = 0
     private var embedder: LlamaEmbedder? // only touched on `queue`
+    private var metalNeedsReset = false // only touched on `queue`
+
+    /// "metal", "cpu", or "none" (no model, or no backend could be created).
+    var backend: String {
+        lock.lock(); defer { lock.unlock() }
+        return _backend.rawValue
+    }
+
+    /// Backend details for GET /memory.
+    var backendInfo: [String: Any] {
+        lock.lock(); defer { lock.unlock() }
+        return [
+            "backend": _backend.rawValue,
+            "requested": _wantCPU ? "cpu" : "metal",
+            "error": _backendError.map { $0 as Any } ?? NSNull(),
+            "switches": _backendSwitches,
+            "cpu_threads": Int(LlamaEmbedder.performanceCores),
+        ]
+    }
+
+    /// Called on UIApplication.didEnterBackground (true) and willEnterForeground (false). Sets the wanted backend
+    /// at once, so every request queued from now on checks it before touching the GPU, and switches on the
+    /// inference queue behind any in-flight request (later requests wait for the switch, none is failed).
+    /// Completion runs on the inference queue with the resulting backend.
+    func setBackground(_ background: Bool, completion: @escaping (String) -> Void) {
+        lock.lock()
+        _wantCPU = background
+        lock.unlock()
+        queue.async {
+            self.applyBackend()
+            completion(self.backend)
+        }
+    }
+
+    /// Brings the embedder to the wanted backend. Only on `queue`.
+    private func applyBackend() {
+        guard let e = embedder else {
+            publishBackend(.none, error: nil, switched: false)
+            return
+        }
+        lock.lock()
+        let target: LlamaEmbedder.Backend = _wantCPU ? .cpu : .metal
+        lock.unlock()
+        guard e.backend != target || metalNeedsReset else { return }
+        let from = e.backend
+        do {
+            try e.switchBackend(to: target)
+        } catch {
+            MemoryMonitor.shared.record("backend switch to \(target.rawValue) failed: \(error)")
+        }
+        metalNeedsReset = false
+        MemoryMonitor.shared.record("backend \(from.rawValue) -> \(e.backend.rawValue) (\(target.rawValue) requested)")
+        publishBackend(e.backend, error: e.backendError, switched: true)
+    }
+
+    private func publishBackend(_ b: LlamaEmbedder.Backend, error: String?, switched: Bool) {
+        lock.lock()
+        _backend = b
+        _backendError = error
+        if switched { _backendSwitches += 1 }
+        lock.unlock()
+    }
 
     var state: State {
         lock.lock(); defer { lock.unlock() }
@@ -89,6 +155,8 @@ final class EmbeddingEngine: @unchecked Sendable {
         setState(.loading(name), name: name)
         queue.async {
             self.embedder = nil // free the old model before allocating the new one
+            self.metalNeedsReset = false
+            self.publishBackend(.none, error: nil, switched: false)
             let monitor = MemoryMonitor.shared
             let before = monitor.record("before load \(name)")
             let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
@@ -140,6 +208,9 @@ final class EmbeddingEngine: @unchecked Sendable {
                 info["external_after_bytes"] = after.externalBytes
                 info["available_after_bytes"] = after.availableBytes
                 self.embedder = e
+                self.publishBackend(e.backend, error: nil, switched: false)
+                self.applyBackend() // loaded while in the background: move to the CPU before any request
+                info["backend"] = e.backend.rawValue
                 let summary = "\(e.description), n_embd \(e.nEmbd), n_ctx \(e.nCtx), n_ubatch \(e.nUbatch), "
                     + "flash attn \(e.flashAttn), footprint +\(gib(UInt64(max(0, Int64(after.footprintBytes) - Int64(before.footprintBytes)))))"
                 self.setState(.ready(summary), nEmbd: e.nEmbd, nCtx: e.nCtx, loadInfo: info)
@@ -177,6 +248,7 @@ final class EmbeddingEngine: @unchecked Sendable {
                 completion(.failure(EngineUnavailable()))
                 return
             }
+            self.applyBackend() // the app may have gone to the background since this request was queued
             let tokenised: [[llama_token]] = prompts.map {
                 switch $0 {
                 case .text(let s): return e.tokenize(s)
@@ -184,7 +256,33 @@ final class EmbeddingEngine: @unchecked Sendable {
                 }
             }
             do {
-                let vecs = try e.embed(tokenised)
+                let vecs: [[Float]]
+                do {
+                    vecs = try e.embed(tokenised)
+                } catch EmbedError.decodeFailed(let code) where e.backend == .metal {
+                    // iOS refused the command buffer: the app went to the background while this request ran
+                    // (GPU access ends before didEnterBackground is delivered). The Metal backend keeps the
+                    // error until its context is recreated, so recreate it either way and retry once; if the
+                    // app is in the background by now, applyBackend moves to the CPU instead.
+                    MemoryMonitor.shared.record("metal decode failed (\(code)), recreating the context and retrying")
+                    self.metalNeedsReset = true
+                    self.applyBackend()
+                    do {
+                        vecs = try e.embed(tokenised)
+                    } catch EmbedError.decodeFailed(let again) where e.backend == .metal {
+                        // Still refused before the notification arrived: finish this request on the CPU. The next
+                        // request (or the lifecycle notification) brings the engine to the wanted backend again.
+                        MemoryMonitor.shared.record("metal decode failed again (\(again)), finishing on the CPU")
+                        do {
+                            try e.switchBackend(to: .cpu)
+                        } catch {
+                            self.publishBackend(e.backend, error: e.backendError, switched: true)
+                            throw error
+                        }
+                        self.publishBackend(e.backend, error: e.backendError, switched: true)
+                        vecs = try e.embed(tokenised)
+                    }
+                }
                 completion(.success(Output(embeddings: vecs, tokenCounts: tokenised.map(\.count))))
             } catch {
                 MemoryMonitor.shared.record("batch failed: \(error)")

@@ -160,6 +160,8 @@ enum MemoryReport {
             "entitlements": EntitlementReport.current.json,
             "model": engine.loadInfo,
             "model_state": engine.state.text,
+            "backend": engine.backend,
+            "backend_info": engine.backendInfo,
             "events": monitor.recentEvents().map { e -> [String: Any] in
                 var d = e.snapshot.json
                 d["event"] = e.label
