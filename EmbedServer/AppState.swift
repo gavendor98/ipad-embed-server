@@ -422,7 +422,6 @@ final class AppState: ObservableObject {
             guard let self, rt.downloadingURL == urlString else { return }
             rt.downloadingURL = nil
             self.update(kind) { $0.downloadProgress = nil }
-            switch result {
             // A re-download marked every slot using this file as loading: reload or fail those too.
             let others = [ModelKind.embedding, .rerank].filter {
                 $0 != kind && self.slot($0).selected == local.lastPathComponent
